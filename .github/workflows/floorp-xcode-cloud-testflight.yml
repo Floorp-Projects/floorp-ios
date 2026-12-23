@@ -38,7 +38,7 @@ jobs:
       app_store_connect_build_number: ${{ steps.xcode_cloud.outputs.build_number }}
     # Artifact verification needs Apple's codesign, security, plutil, and
     # dwarfdump tools after Xcode Cloud finishes the signed export.
-    runs-on: macos-26
+    runs-on: macos-26-intel
     # The client permits up to 180 minutes for Xcode Cloud plus 60 minutes for
     # App Store processing; allow another 90 minutes to download, verify, and
     # retain both signed distribution artifacts without weakening either wait.
