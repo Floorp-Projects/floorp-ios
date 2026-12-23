@@ -241,6 +241,8 @@ jobs:
             --test 'SiteImageViewTests/FaviconURLCacheTests/testRetrieveCacheWithExpired()' \
             --test 'SiteImageViewTests/FaviconURLCacheTests/testInitializationDoesNotRetainCacheWhileRetrievalIsSuspended()' \
             --test 'SiteImageViewTests/FaviconURLCacheTests/testCacheURLPreservesNewValueAfterInitialRetrieval()' \
+            --test 'SiteImageViewTests/FaviconURLCacheTests/testPreserveTaskDoesNotRetainCacheWhileDebounceIsSuspended()' \
+            --test 'SiteImageViewTests/FaviconURLCacheTests/testPreserveTaskSavesCacheAfterDebounce()' \
             --test 'SiteImageViewTests/FaviconURLCacheTests/testClearCacheDoesNotRestoreEntriesFromInitialRetrieval()'
 
       - name: Upload favicon cache stability result
