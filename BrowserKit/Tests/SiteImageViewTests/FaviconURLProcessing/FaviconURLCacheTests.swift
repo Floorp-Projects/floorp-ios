@@ -64,6 +64,52 @@ class FaviconURLCacheTests: XCTestCase {
         await fileManager.resumeRead()
     }
 
+    func testPreserveTaskDoesNotRetainCacheWhileDebounceIsSuspended() async throws {
+        let firstDelayStarted = expectation(description: "First preserve delay started")
+        let secondDelayStarted = expectation(description: "Second preserve delay started")
+        let delay = MockFaviconPreserveDelay(started: [firstDelayStarted, secondDelayStarted])
+        let fileManager = MockURLCacheFileManager()
+        var subject: DefaultFaviconURLCache? = DefaultFaviconURLCache(fileManager: fileManager,
+                                                                      preserveDelay: { _ in await delay.wait() })
+        weak var weakSubject = subject
+        let url = try XCTUnwrap(URL(string: "https://firefox.com/favicon.ico"))
+        await subject?.cacheURL(cacheKey: "firefox", faviconURL: url)
+        await fulfillment(of: [firstDelayStarted], timeout: 5)
+
+        let result = try? await subject?.getURLFromCache(cacheKey: "firefox")
+        XCTAssertEqual(result, url)
+        await fulfillment(of: [secondDelayStarted], timeout: 5)
+
+        subject = nil
+        XCTAssertNil(weakSubject)
+        await delay.resumeAll()
+    }
+
+    func testPreserveTaskSavesCacheAfterDebounce() async throws {
+        let delayStarted = expectation(description: "Preserve delay started")
+        let saveFinished = expectation(description: "Cache saved")
+        let delay = MockFaviconPreserveDelay(started: [delayStarted])
+        let fileManager = MockURLCacheFileManager(saveFinished: saveFinished)
+        let subject = DefaultFaviconURLCache(fileManager: fileManager,
+                                             preserveDelay: { _ in await delay.wait() })
+        let url = try XCTUnwrap(URL(string: "https://firefox.com/favicon.ico"))
+
+        await subject.cacheURL(cacheKey: "firefox", faviconURL: url)
+        await fulfillment(of: [delayStarted], timeout: 5)
+        let before = await fileManager.savedData
+        XCTAssertNil(before)
+        await delay.resumeAll()
+        await fulfillment(of: [saveFinished], timeout: 5)
+
+        let saved = await fileManager.savedData
+        let unarchiver = try NSKeyedUnarchiver(forReadingFrom: XCTUnwrap(saved))
+        let entries = try XCTUnwrap(unarchiver.decodeDecodable([FaviconURL].self, forKey: "favicon-url-cache"))
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.cacheKey, "firefox")
+        XCTAssertEqual(entries.first?.faviconURL, url.absoluteString)
+        withExtendedLifetime(subject) {}
+    }
+
     func testCacheURLPreservesNewValueAfterInitialRetrieval() async {
         let cacheKey = "firefox"
         let stored = FaviconURL(cacheKey: cacheKey, faviconURL: "https://firefox.com/old.ico", createdAt: Date())
@@ -131,16 +177,46 @@ class FaviconURLCacheTests: XCTestCase {
     }
 }
 
+private actor MockFaviconPreserveDelay {
+    private let started: [XCTestExpectation]
+    private var continuations = [CheckedContinuation<Void, Never>]()
+    private var released = false
+
+    init(started: [XCTestExpectation]) {
+        self.started = started
+    }
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation in
+            let index = continuations.count
+            continuations.append(continuation)
+            if started.indices.contains(index) {
+                started[index].fulfill()
+            }
+        }
+    }
+
+    func resumeAll() {
+        released = true
+        continuations.forEach { $0.resume() }
+        continuations.removeAll()
+    }
+}
+
 actor MockURLCacheFileManager: URLCacheFileManager {
     private let data: Data?
     private let readStarted: XCTestExpectation?
+    private let saveFinished: XCTestExpectation?
     private var shouldSuspendRead: Bool
     private var readContinuation: CheckedContinuation<Void, Never>?
     private(set) var readCount = 0
+    private(set) var savedData: Data?
 
-    init(data: Data? = nil, readStarted: XCTestExpectation? = nil) {
+    init(data: Data? = nil, readStarted: XCTestExpectation? = nil, saveFinished: XCTestExpectation? = nil) {
         self.data = data
         self.readStarted = readStarted
+        self.saveFinished = saveFinished
         shouldSuspendRead = readStarted != nil
     }
 
@@ -161,5 +237,8 @@ actor MockURLCacheFileManager: URLCacheFileManager {
         readContinuation = nil
     }
 
-    func saveURLCache(data: Data) {}
+    func saveURLCache(data: Data) {
+        savedData = data
+        saveFinished?.fulfill()
+    }
 }

@@ -22,9 +22,12 @@ actor DefaultFaviconURLCache: FaviconURLCache {
     private var retrievalTask: Task<Data?, Never>?
     private var preserveTask: Task<Void, Never>?
     private let preserveDebounceTime: UInt64 = 10_000_000_000 // 10 seconds
+    private let preserveDelay: @Sendable (UInt64) async throws -> Void
 
-    init(fileManager: URLCacheFileManager = DefaultURLCacheFileManager()) {
+    init(fileManager: URLCacheFileManager = DefaultURLCacheFileManager(),
+         preserveDelay: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) {
         self.fileManager = fileManager
+        self.preserveDelay = preserveDelay
         retrievalTask = Task {
             await fileManager.getURLCache()
         }
@@ -64,12 +67,20 @@ actor DefaultFaviconURLCache: FaviconURLCache {
 
     private func preserveCache() {
         preserveTask?.cancel()
+        let debounceTime = preserveDebounceTime
+        let delay = preserveDelay
+        let fileManager = self.fileManager
         preserveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: self?.preserveDebounceTime ?? 0)
+            do {
+                try await delay(debounceTime)
+            } catch {
+                return
+            }
             guard !Task.isCancelled,
-                  let data = await self?.archiveCacheData()
+                  let data = await self?.archiveCacheData(),
+                  !Task.isCancelled
             else { return }
-            await self?.fileManager.saveURLCache(data: data)
+            await fileManager.saveURLCache(data: data)
         }
     }
 
