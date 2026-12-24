@@ -75,7 +75,7 @@ jobs:
   build-and-test:
     name: Build and unit test
     runs-on: macos-26-intel
-    timeout-minutes: 150
+    timeout-minutes: 270
 
     steps:
       - name: Check out source

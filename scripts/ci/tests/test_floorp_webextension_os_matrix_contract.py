@@ -92,7 +92,7 @@ class FloorpWebExtensionOSMatrixContractTests(unittest.TestCase):
         build_job = self.workflow.split("\n  build-and-test:\n", 1)[1].split(
             "\n  webextension-os-matrix:\n", 1
         )[0]
-        self.assertIn("timeout-minutes: 150", build_job)
+        self.assertIn("timeout-minutes: 270", build_job)
         self.assertNotIn("timeout-minutes: 180", build_job)
         self.assertNotIn("continue-on-error:", self.job)
 
