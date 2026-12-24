@@ -74,7 +74,7 @@ jobs:
 
   build-and-test:
     name: Build and unit test
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 150
 
     steps:
@@ -575,7 +575,7 @@ jobs:
 
   webextension-os-matrix:
     name: Native WebExtensions iOS 18.4 and 26.0 acceptance
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 180
 
     steps:
