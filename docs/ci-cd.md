@@ -45,7 +45,7 @@ The `Floorp iOS CI` workflow runs for pull requests and pushes to `main` and per
 9. Run the already-built `FloorpCI` plan and retain diagnostics for seven days only when the job fails.
 
 A separate `Native WebExtensions iOS 18.4 and 26.0 acceptance` job runs on
-`macos-15` with Xcode 26.3 selected from `.xcode-version`. Hosted-image SDK
+`macos-15-intel` with Xcode 26.3 selected from `.xcode-version`. Hosted-image SDK
 listings do not guarantee that either test simulator runtime is installed,
 so the job obtains exact iOS 18.4 and iOS 26.0 runtimes on demand. Runtime
 downloads use Xcode 16.3 for iOS 18.4 and Xcode 26.0.1 for iOS 26.0.
