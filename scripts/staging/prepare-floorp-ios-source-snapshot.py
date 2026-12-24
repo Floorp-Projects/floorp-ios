@@ -20,9 +20,12 @@ from typing import BinaryIO
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 NODE_VERSION = "24.18.1"
-NODE_ARCHIVE_NAME = f"node-v{NODE_VERSION}-darwin-arm64.tar.gz"
-NODE_ARCHIVE_URL = f"https://nodejs.org/download/release/v{NODE_VERSION}/{NODE_ARCHIVE_NAME}"
-NODE_ARCHIVE_SHA256 = "eb02f7fab96d3d67de40c5ec8566096fcb4c2026728787683ae5a97eb612b941"
+NODE_ARCHIVE_BASE_URL = f"https://nodejs.org/download/release/v{NODE_VERSION}"
+# Official Node.js v24.18.1 SHASUMS256.txt; preserve architecture-specific pins.
+NODE_ARCHIVE_PINS = {
+    "arm64": ("arm64", "eb02f7fab96d3d67de40c5ec8566096fcb4c2026728787683ae5a97eb612b941"),
+    "x86_64": ("x64", "6fb20fceacbb157c2f95825b80df4a454a0f6d81cdcd7bb81eeae9147e0e76ec"),
+}
 NIMBUS_FML_LOCK_RELATIVE = "scripts/staging/nimbus-fml-binary.lock.json"
 NIMBUS_FML_ARCHES = {
     "arm64": "aarch64-apple-darwin",
@@ -231,9 +234,17 @@ def safe_remove_tree(path: Path, root: Path, label: str) -> None:
     shutil.rmtree(path)
 
 
-def install_pinned_node(tool: Path, environment: dict[str, str]) -> tuple[Path, Path, Path]:
-    require(os.uname().sysname == "Darwin" and os.uname().machine == "arm64", "pinned Node archive requires macOS arm64")
-    archive = tool / NODE_ARCHIVE_NAME
+def pinned_node_archive(system: str, machine: str) -> dict[str, str]:
+    require(system == "Darwin" and machine in NODE_ARCHIVE_PINS, "pinned Node archive requires macOS arm64 or x86_64")
+    node_arch, digest = NODE_ARCHIVE_PINS[machine]
+    name = f"node-v{NODE_VERSION}-darwin-{node_arch}.tar.gz"
+    return {"name": name, "url": f"{NODE_ARCHIVE_BASE_URL}/{name}", "sha256": digest}
+
+
+def install_pinned_node(tool: Path, environment: dict[str, str]) -> tuple[Path, Path, Path, dict[str, str]]:
+    host = os.uname()
+    pin = pinned_node_archive(host.sysname, host.machine)
+    archive = tool / pin["name"]
     run(
         [
             "/usr/bin/curl",
@@ -246,7 +257,7 @@ def install_pinned_node(tool: Path, environment: dict[str, str]) -> tuple[Path, 
             "--silent",
             "--show-error",
             "--location",
-            NODE_ARCHIVE_URL,
+            pin["url"],
             "--output",
             str(archive),
         ],
@@ -254,7 +265,7 @@ def install_pinned_node(tool: Path, environment: dict[str, str]) -> tuple[Path, 
         environment=environment,
         label="pinned Node.js download",
     )
-    require(sha256_file(archive) == NODE_ARCHIVE_SHA256, "pinned Node.js archive SHA-256 mismatch")
+    require(sha256_file(archive) == pin["sha256"], "pinned Node.js archive SHA-256 mismatch")
     destination = tool / "node"
     private_directory(destination, "pinned Node.js extraction", create=True)
     try:
@@ -280,12 +291,12 @@ def install_pinned_node(tool: Path, environment: dict[str, str]) -> tuple[Path, 
                     f"pinned Node.js archive link escapes extraction: {member.name}",
                 )
         opened.extractall(destination)
-    root = destination / f"node-v{NODE_VERSION}-darwin-arm64"
+    root = destination / pin["name"].removesuffix(".tar.gz")
     node = root / "bin/node"
     npm = root / "bin/npm"
     regular_file(node.resolve(strict=True), "pinned Node.js binary")
     regular_file(npm.resolve(strict=True), "pinned npm client")
-    return node, npm, archive
+    return node, npm, archive, pin
 
 
 def compare_archive(source_root: Path, archive: Path) -> set[str]:
@@ -733,7 +744,7 @@ def prepare(
         "TMPDIR": str(tool / "tmp"),
         "USER": user,
     }
-    node, npm, node_archive = install_pinned_node(tool, base_environment)
+    node, npm, node_archive, node_pin = install_pinned_node(tool, base_environment)
     environment = {
         **base_environment,
         "CI": "true",
@@ -885,9 +896,9 @@ def prepare(
             "nimbus_binary": nimbus_binary,
             "nimbus_script_sha256": sha256_file(nimbus),
             "node_archive": {
-                "name": NODE_ARCHIVE_NAME,
+                "name": node_pin["name"],
                 "sha256": sha256_file(node_archive),
-                "url": NODE_ARCHIVE_URL,
+                "url": node_pin["url"],
             },
             "node": tool_record(node, node_version),
             "npm": tool_record(npm, npm_version),
