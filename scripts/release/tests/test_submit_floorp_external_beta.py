@@ -369,6 +369,7 @@ class SubmitExternalBetaScriptTests(unittest.TestCase):
         result_value = json.loads(result.read_text())
         self.assertEqual(result_value["build_id"], "bld-1")
         self.assertEqual(result_value["review_state"], "planned")
+        self.assertIsNone(result_value["beta_review_state"])
         for line in record.read_text().splitlines():
             argv = json.loads(line)
             if argv[0] in ("post", "patch"):
@@ -378,7 +379,9 @@ class SubmitExternalBetaScriptTests(unittest.TestCase):
     def test_review_patch_contains_notes_only_and_never_replays_credentials(self):
         proc, record, _, _, result = self.run_script("--authorize-mutation")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(result.read_text())["review_state"], "submitted")
+        result_value = json.loads(result.read_text())
+        self.assertEqual(result_value["review_state"], "submitted")
+        self.assertEqual(result_value["beta_review_state"], "WAITING_FOR_REVIEW")
         calls = [json.loads(line) for line in record.read_text().splitlines()]
         review_patch = next(
             argv for argv in calls
@@ -529,10 +532,9 @@ class SubmitExternalBetaScriptTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(
-                    json.loads(result.read_text())["submission_id"],
-                    "existing-submission",
-                )
+                result_value = json.loads(result.read_text())
+                self.assertEqual(result_value["submission_id"], "existing-submission")
+                self.assertEqual(result_value["beta_review_state"], review_state)
                 calls = [json.loads(line) for line in record.read_text().splitlines()]
                 self.assertFalse(any(
                     argv[0:2] == ["post", "/v1/betaAppReviewSubmissions"]

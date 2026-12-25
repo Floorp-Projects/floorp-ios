@@ -158,6 +158,18 @@ jobs:
               handle.write(f"APP_STORE_CONNECT_PRIVATE_KEY_PATH={key_path}\n")
           PY
 
+      - name: Resolve existing external beta group
+        run: |
+          set -euo pipefail
+          group_json="$RUNNER_TEMP/floorp-external-beta-group.json"
+          python3 scripts/release/resolve-floorp-external-beta-group.py \
+            --client scripts/release/app-store-connect-api.py \
+            --app-id "$FLOORP_APP_ID" \
+            --expected-bundle-id "$FLOORP_BUNDLE_ID" \
+            --expected-public-link "$FLOORP_TESTFLIGHT_PUBLIC_LINK" \
+            --output "$group_json"
+          printf 'FLOORP_EXTERNAL_BETA_GROUP=%s\n' "$group_json" >> "$GITHUB_ENV"
+
       - name: Start Xcode Cloud and wait for completion
         id: xcode_cloud
         run: |
@@ -354,18 +366,6 @@ jobs:
             --receipt "$FLOORP_XCODE_CLOUD_BUILD_RECEIPT" \
             --output "$notes"
           printf 'FLOORP_APP_REVIEW_NOTES=%s\n' "$notes" >> "$GITHUB_ENV"
-
-      - name: Resolve existing external beta group
-        run: |
-          set -euo pipefail
-          group_json="$RUNNER_TEMP/floorp-external-beta-group.json"
-          python3 scripts/release/resolve-floorp-external-beta-group.py \
-            --client scripts/release/app-store-connect-api.py \
-            --app-id "$FLOORP_APP_ID" \
-            --expected-bundle-id "$FLOORP_BUNDLE_ID" \
-            --expected-public-link "$FLOORP_TESTFLIGHT_PUBLIC_LINK" \
-            --output "$group_json"
-          printf 'FLOORP_EXTERNAL_BETA_GROUP=%s\n' "$group_json" >> "$GITHUB_ENV"
 
       - name: Submit exact build to existing external beta group
         env:

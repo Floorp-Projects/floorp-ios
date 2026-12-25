@@ -578,17 +578,24 @@ else
 fi
 
 REVIEW_STATE="submitted"
+BETA_REVIEW_STATE=""
 if [[ -n "$DRY_RUN" ]]; then
     REVIEW_STATE="planned"
+else
+    BETA_REVIEW_STATE="$(python3 - "$TMP_DIR/submission-after-validated.json" <<'PYEOF'
+import json, sys
+print(json.load(open(sys.argv[1]))["betaReviewState"])
+PYEOF
+)"
 fi
 
 python3 - "$OUTPUT" "$APP_ID" "$BUILD_ID" "$BUILD_NUMBER" "$GROUP_ID" \
     "$RUN_ID" "$WORKFLOW_ID" "$SOURCE_SHA" "$SUBMISSION_ID" "$REVIEW_STATE" \
-    "$BEFORE" "$AFTER" <<'PYEOF'
+    "$BETA_REVIEW_STATE" "$BEFORE" "$AFTER" <<'PYEOF'
 import json, sys
 (
     output, app_id, build_id, build_number, group_id, run_id, workflow_id,
-    source_sha, submission_id, review_state, before, after,
+    source_sha, submission_id, review_state, beta_review_state, before, after,
 ) = sys.argv[1:]
 result = {
     "app_id": app_id,
@@ -599,6 +606,7 @@ result = {
     "xcode_cloud_run_id": run_id,
     "xcode_cloud_workflow_id": workflow_id,
     "submission_id": submission_id,
+    "beta_review_state": beta_review_state or None,
     "before": json.load(open(before)),
     "after": json.load(open(after)),
     "review_state": review_state,
