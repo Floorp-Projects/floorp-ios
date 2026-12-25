@@ -8,6 +8,8 @@ import WebKit
 
 @MainActor
 final class WKEngineWebViewTests: XCTestCase, @unchecked Sendable {
+    private static var retainedWarmupWebViews = [WKWebView]()
+
     private let delegate = MockWKEngineWebViewDelegate()
     private let testURL = URL(string: "https://www.example.com/")!
 
@@ -20,6 +22,7 @@ final class WKEngineWebViewTests: XCTestCase, @unchecked Sendable {
     }
 
     func testLoad_callsObservers() async throws {
+        try await warmUpWebContentProcess()
         let handler = ObserverFixtureSchemeHandler()
         let subject = createSubject(schemeHandler: handler)
         subject.frame = CGRect(x: 0, y: 0, width: 320, height: 480)
@@ -121,14 +124,30 @@ final class WKEngineWebViewTests: XCTestCase, @unchecked Sendable {
         if let navigationError { throw navigationError }
     }
 
+    private func warmUpWebContentProcess() async throws {
+        let webView = WKWebView(frame: .zero)
+        do {
+            try await completeNavigation(webView, timeout: 30) {
+                webView.loadHTMLString("<html><body>WebKit warmup</body></html>", baseURL: nil)
+            }
+        } catch {
+            if webView.isLoading {
+                // Keep the pending document alive so teardown does not mask the timeout.
+                Self.retainedWarmupWebViews.append(webView)
+            }
+            throw error
+        }
+    }
+
     private func completeNavigation(_ webView: WKWebView,
+                                    timeout: TimeInterval = 10,
                                     action: () -> WKNavigation?) async throws {
         let completion = XCTestExpectation(description: "Local observer fixture navigation completes")
         let observer = ObserverFixtureNavigationDelegate(completion: completion)
         webView.navigationDelegate = observer
         defer { webView.navigationDelegate = nil }
         observer.navigation = try XCTUnwrap(action(), "WebKit did not start the local fixture navigation")
-        let result = await XCTWaiter.fulfillment(of: [completion], timeout: 10)
+        let result = await XCTWaiter.fulfillment(of: [completion], timeout: timeout)
         guard result == .completed else {
             throw NSError(domain: "ObserverFixtureNavigation", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Local fixture navigation did not complete: \(result)"

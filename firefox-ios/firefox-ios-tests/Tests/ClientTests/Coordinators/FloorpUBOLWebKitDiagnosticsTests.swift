@@ -596,6 +596,100 @@ final class FloorpUBOLWebKitDiagnosticsTests: XCTestCase {
         XCTAssertEqual(replacement.autoresizingMask, failedWebView.autoresizingMask)
     }
 
+    func testInitialRulesetUpdateValidatorAcceptsCompletedRequiredUpdate() throws {
+        try validateInitialRulesetUpdateJSON(makeInitialRulesetUpdateJSON())
+    }
+
+    func testInitialRulesetUpdateValidatorRejectsNoDifferenceWithoutUpdate() {
+        let json = makeInitialRulesetUpdateJSON(
+            currentRulesets: "easylist,easyprivacy,ublock-filters",
+            disableRulesetIds: "",
+            updateRequired: false,
+            updateCallCount: 0,
+            updateCompleted: false
+        )
+
+        XCTAssertThrowsError(try validateInitialRulesetUpdateJSON(json)) { error in
+            XCTAssertEqual(
+                error as? FloorpUBOLInitialRulesetUpdateValidationError,
+                .updateOmitted
+            )
+        }
+    }
+
+    func testInitialRulesetUpdateValidatorRejectsNoopUpdateReadbackMismatch() {
+        let json = makeInitialRulesetUpdateJSON(
+            afterLegacyUpdate: "adguard-mobile,easylist,easyprivacy,ublock-filters"
+        )
+
+        XCTAssertThrowsError(try validateInitialRulesetUpdateJSON(json)) { error in
+            XCTAssertEqual(
+                error as? FloorpUBOLInitialRulesetUpdateValidationError,
+                .readbackMismatch
+            )
+        }
+    }
+
+    func testInitialRulesetUpdateValidatorRejectsIncompleteAPICompletion() {
+        let json = makeInitialRulesetUpdateJSON(updateCompleted: false)
+
+        XCTAssertThrowsError(try validateInitialRulesetUpdateJSON(json)) { error in
+            XCTAssertEqual(
+                error as? FloorpUBOLInitialRulesetUpdateValidationError,
+                .updateDidNotComplete
+            )
+        }
+    }
+
+    func testInitialRulesetUpdateValidatorRejectsMissingRequiredField() {
+        let json = "{\"currentRulesets\":\"easylist,easyprivacy,ublock-filters,adguard-mobile\","
+            + "\"enableRulesetIds\":\"\",\"disableRulesetIds\":\"adguard-mobile\","
+            + "\"updateRequired\":true,\"updateCallCount\":1,"
+            + "\"afterLegacyUpdate\":\"easylist,easyprivacy,ublock-filters\"}"
+
+        XCTAssertThrowsError(try validateInitialRulesetUpdateJSON(json)) { error in
+            XCTAssertEqual(
+                error as? FloorpUBOLInitialRulesetUpdateValidationError,
+                .malformedResult
+            )
+        }
+    }
+
+    func testInitialRulesetUpdateValidatorRejectsInvalidJSON() {
+        XCTAssertThrowsError(try validateInitialRulesetUpdateJSON("not-json")) { error in
+            XCTAssertEqual(
+                error as? FloorpUBOLInitialRulesetUpdateValidationError,
+                .malformedResult
+            )
+        }
+    }
+
+    private func validateInitialRulesetUpdateJSON(_ json: String) throws {
+        _ = try FloorpUBOLInitialRulesetUpdateValidator.validatedResult(
+            from: json,
+            expectedRulesets: ["ublock-filters", "easylist", "easyprivacy"],
+            requiredRemovedRuleset: "adguard-mobile"
+        )
+    }
+
+    private func makeInitialRulesetUpdateJSON(
+        currentRulesets: String = "easylist,easyprivacy,ublock-filters,adguard-mobile",
+        enableRulesetIds: String = "",
+        disableRulesetIds: String = "adguard-mobile",
+        updateRequired: Bool = true,
+        updateCallCount: Int = 1,
+        updateCompleted: Bool = true,
+        afterLegacyUpdate: String = "easylist,easyprivacy,ublock-filters"
+    ) -> String {
+        "{\"currentRulesets\":\"\(currentRulesets)\","
+            + "\"enableRulesetIds\":\"\(enableRulesetIds)\","
+            + "\"disableRulesetIds\":\"\(disableRulesetIds)\","
+            + "\"updateRequired\":\(updateRequired),"
+            + "\"updateCallCount\":\(updateCallCount),"
+            + "\"updateCompleted\":\(updateCompleted),"
+            + "\"afterLegacyUpdate\":\"\(afterLegacyUpdate)\"}"
+    }
+
     func testOfficialUBOLWebKitDNRCompilerMatrixAndBisectsSingletonFailures() async throws {
         guard ProcessInfo.processInfo.environment[Self.optInEnvironmentKey] == "1" else {
             throw XCTSkip(
@@ -744,9 +838,77 @@ private enum FloorpUBOLPrivateBrowsingRecovery {
     }
 }
 
+private struct FloorpUBOLInitialRulesetUpdateResult: Decodable {
+    let currentRulesets: String
+    let enableRulesetIds: String
+    let disableRulesetIds: String
+    let updateRequired: Bool
+    let updateCallCount: Int
+    let updateCompleted: Bool
+    let afterLegacyUpdate: String
+}
+
+private enum FloorpUBOLInitialRulesetUpdateValidationError: Error, Equatable {
+    case malformedResult
+    case updateOmitted
+    case unexpectedUpdateCallCount(Int)
+    case updateDidNotComplete
+    case initialStateMismatch
+    case mutationMismatch
+    case readbackMismatch
+}
+
+private enum FloorpUBOLInitialRulesetUpdateValidator {
+    static func validatedResult(
+        from json: String,
+        expectedRulesets: [String],
+        requiredRemovedRuleset: String
+    ) throws -> FloorpUBOLInitialRulesetUpdateResult {
+        guard let data = json.data(using: .utf8) else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.malformedResult
+        }
+        let result: FloorpUBOLInitialRulesetUpdateResult
+        do {
+            result = try JSONDecoder().decode(FloorpUBOLInitialRulesetUpdateResult.self, from: data)
+        } catch {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.malformedResult
+        }
+        guard result.updateRequired && result.updateCallCount != 0 else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.updateOmitted
+        }
+        guard result.updateCallCount == 1 else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.unexpectedUpdateCallCount(
+                result.updateCallCount
+            )
+        }
+        guard result.updateCompleted else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.updateDidNotComplete
+        }
+
+        let expected = Set(expectedRulesets)
+        let removed = Set([requiredRemovedRuleset])
+        guard rulesetIDs(from: result.currentRulesets) == expected.union(removed) else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.initialStateMismatch
+        }
+        guard rulesetIDs(from: result.enableRulesetIds).isEmpty
+                && rulesetIDs(from: result.disableRulesetIds) == removed else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.mutationMismatch
+        }
+        guard rulesetIDs(from: result.afterLegacyUpdate) == expected else {
+            throw FloorpUBOLInitialRulesetUpdateValidationError.readbackMismatch
+        }
+        return result
+    }
+
+    private static func rulesetIDs(from joined: String) -> Set<String> {
+        Set(joined.split(separator: ",", omittingEmptySubsequences: true).map(String.init))
+    }
+}
+
 @MainActor
 private final class FloorpUBOLReleaseAcceptanceSession {
     private static let defaultRulesets = ["ublock-filters", "easylist", "easyprivacy"]
+    private static let initialUpdateProofRemovedRuleset = "adguard-mobile"
     private static let japaneseRuleset = "jpn-1"
     private static let coldBackgroundReadinessTimeoutNanoseconds: UInt64 = 240_000_000_000
     private static let warmBackgroundReadinessTimeoutNanoseconds: UInt64 = 90_000_000_000
@@ -1391,47 +1553,92 @@ private final class FloorpUBOLReleaseAcceptanceSession {
         let procedural = """
         {"selector":"#floorp-procedural-cosmetic","tasks":[["has-text","Sponsored by Floorp"]]}
         """
-        let raw = try await extensionWebView.floorpCallAsyncJavaScript(
-            """
-            const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
-            await modeManager.setFilteringModeDetails({
-                none: new Set(),
-                basic: new Set(),
-                optimal: new Set([ 'all-urls' ]),
-                complete: new Set(),
-            });
-            const current = await browser.declarativeNetRequest.getEnabledRulesets();
-            const enableRulesetIds = requestedRulesets.filter(id => !current.includes(id));
-            const disableRulesetIds = current.filter(id => !requestedRulesets.includes(id));
-            if ( enableRulesetIds.length || disableRulesetIds.length ) {
-                await browser.declarativeNetRequest.updateEnabledRulesets({
-                    enableRulesetIds,
-                    disableRulesetIds,
-                });
+        let selectors = [
+            "#floorp-custom-cosmetic, html body #floorp-custom-form-control",
+            procedural
+        ]
+        let optimalJavaScriptStartedAt = DispatchTime.now().uptimeNanoseconds
+        func remainingOptimalJavaScriptTimeout() throws -> UInt64 {
+            let total: UInt64 = 60_000_000_000
+            let elapsed = DispatchTime.now().uptimeNanoseconds - optimalJavaScriptStartedAt
+            guard elapsed < total else {
+                throw FloorpUBOLDNRDiagnosticError.javaScriptTimedOut
             }
-            const config = await import(browser.runtime.getURL('js/config.js'));
-            config.rulesetConfig.enabledRulesets = requestedRulesets;
-            config.rulesetConfig.strictBlockMode = false;
-            await config.saveRulesetConfig();
-            await browser.runtime.sendMessage({ what: 'setDeveloperMode', state: true });
-            const filterManager = await import(browser.runtime.getURL('js/filter-manager.js'));
-            await filterManager.removeAllCustomFilters('localhost');
-            const scriptingManager = await import(browser.runtime.getURL('js/scripting-manager.js'));
-            await filterManager.addCustomFilters('localhost', selectors);
-            const rulesetManager = await import(browser.runtime.getURL('js/ruleset-manager.js'));
-            await rulesetManager.updateDynamicAndSessionRules();
-            await scriptingManager.registerContentScripts();
-            return await modeManager.getDefaultFilteringMode();
-            """,
-            arguments: [
-                "requestedRulesets": Self.defaultRulesets,
-                "selectors": [
-                    "#floorp-custom-cosmetic, html body #floorp-custom-form-control",
-                    procedural
-                ]
-            ],
-            contentWorld: .page
+            return total - elapsed
+        }
+
+        _ = try await measureOptimalStage("filtering-mode-details") {
+            try await extensionWebView.floorpCallAsyncJavaScript(
+                """
+                const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
+                await modeManager.setFilteringModeDetails({
+                    none: new Set(),
+                    basic: new Set(),
+                    optimal: new Set([ 'all-urls' ]),
+                    complete: new Set(),
+                });
+                return true;
+                """,
+                arguments: [:],
+                contentWorld: .page,
+                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
+            )
+        }
+
+        let legacyUpdate = try await updateEnabledRulesetsForOptimalMode(
+            timeoutNanoseconds: remainingOptimalJavaScriptTimeout()
         )
+        print("FLOORP_UBOL_OPTIMAL_DIAG legacy=\(legacyUpdate)")
+
+        _ = try await measureOptimalStage("optimal-config-and-custom-filters") {
+            try await extensionWebView.floorpCallAsyncJavaScript(
+                """
+                const config = await import(browser.runtime.getURL('js/config.js'));
+                config.rulesetConfig.enabledRulesets = requestedRulesets;
+                config.rulesetConfig.strictBlockMode = false;
+                await config.saveRulesetConfig();
+                await browser.runtime.sendMessage({ what: 'setDeveloperMode', state: true });
+                const filterManager = await import(browser.runtime.getURL('js/filter-manager.js'));
+                await filterManager.removeAllCustomFilters('localhost');
+                const scriptingManager = await import(browser.runtime.getURL('js/scripting-manager.js'));
+                await filterManager.addCustomFilters('localhost', selectors);
+                return true;
+                """,
+                arguments: [
+                    "requestedRulesets": Self.defaultRulesets,
+                    "selectors": selectors
+                ],
+                contentWorld: .page,
+                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
+            )
+        }
+
+        _ = try await measureOptimalStage("dynamic-session-rules") {
+            try await extensionWebView.floorpCallAsyncJavaScript(
+                """
+                const rulesetManager = await import(browser.runtime.getURL('js/ruleset-manager.js'));
+                await rulesetManager.updateDynamicAndSessionRules();
+                return true;
+                """,
+                arguments: [:],
+                contentWorld: .page,
+                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
+            )
+        }
+
+        let raw = try await measureOptimalStage("register-scripts-and-read-mode") {
+            try await extensionWebView.floorpCallAsyncJavaScript(
+                """
+                const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
+                const scriptingManager = await import(browser.runtime.getURL('js/scripting-manager.js'));
+                await scriptingManager.registerContentScripts();
+                return await modeManager.getDefaultFilteringMode();
+                """,
+                arguments: [:],
+                contentWorld: .page,
+                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
+            )
+        }
         guard let level = (raw as? NSNumber)?.intValue else {
             throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
                 "optimal mode setup returned \(String(describing: raw))"
@@ -1441,6 +1648,140 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             containing: ["css-specific", "css-user", "ublock-filters.main", "ublock-filters.isolated"]
         )
         return level
+    }
+
+    private func measureOptimalStage<StageResult>(
+        _ name: String,
+        operation: () async throws -> StageResult
+    ) async rethrows -> StageResult {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let value = try await operation()
+        let milliseconds = (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+        print("FLOORP_UBOL_OPTIMAL_STAGE \(name) milliseconds=\(milliseconds)")
+        return value
+    }
+
+    private func updateEnabledRulesetsForOptimalMode(
+        timeoutNanoseconds: UInt64
+    ) async throws -> String {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        func remainingTimeout() throws -> UInt64 {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - startedAt
+            guard elapsed < timeoutNanoseconds else {
+                throw FloorpUBOLDNRDiagnosticError.javaScriptTimedOut
+            }
+            return timeoutNanoseconds - elapsed
+        }
+
+        let fixture = try await measureOptimalStage("initial-ruleset-fixture") {
+            try await prepareInitialRulesetUpdateFixture(
+                timeoutNanoseconds: remainingTimeout()
+            )
+        }
+        print("FLOORP_UBOL_OPTIMAL_DIAG fixture=\(fixture)")
+        let json = try await measureOptimalStage("legacy-ruleset-update") {
+            try await executeEnabledRulesetUpdateForOptimalMode(
+                timeoutNanoseconds: remainingTimeout()
+            )
+        }
+        _ = try FloorpUBOLInitialRulesetUpdateValidator.validatedResult(
+            from: json,
+            expectedRulesets: Self.defaultRulesets,
+            requiredRemovedRuleset: Self.initialUpdateProofRemovedRuleset
+        )
+        return json
+    }
+
+    private func prepareInitialRulesetUpdateFixture(
+        timeoutNanoseconds: UInt64
+    ) async throws -> String {
+        let result = try await extensionWebView.floorpCallAsyncJavaScript(
+            """
+            const targetRulesets = requestedRulesets.concat([requiredRemovedRuleset]);
+            const current = await browser.declarativeNetRequest.getEnabledRulesets();
+            const enableRulesetIds = targetRulesets.filter(id => !current.includes(id));
+            const disableRulesetIds = current.filter(id => !targetRulesets.includes(id));
+            const fixtureUpdateRequired = enableRulesetIds.length !== 0
+                || disableRulesetIds.length !== 0;
+            if ( fixtureUpdateRequired ) {
+                await browser.declarativeNetRequest.updateEnabledRulesets({
+                    enableRulesetIds,
+                    disableRulesetIds,
+                });
+            }
+            const after = await browser.declarativeNetRequest.getEnabledRulesets();
+            const expected = targetRulesets.slice().sort();
+            const actual = after.slice().sort();
+            if ( JSON.stringify(actual) !== JSON.stringify(expected) ) {
+                throw new Error(`Initial ruleset fixture mismatch: ${actual} !== ${expected}`);
+            }
+            return JSON.stringify({
+                currentRulesets: current.join(','),
+                targetRulesets: targetRulesets.join(','),
+                fixtureUpdateRequired,
+                afterFixtureUpdate: after.join(','),
+            });
+            """,
+            arguments: [
+                "requestedRulesets": Self.defaultRulesets,
+                "requiredRemovedRuleset": Self.initialUpdateProofRemovedRuleset
+            ],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        guard let json = result as? String else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "initial ruleset fixture returned \(String(describing: result))"
+            )
+        }
+        return json
+    }
+
+    private func executeEnabledRulesetUpdateForOptimalMode(
+        timeoutNanoseconds: UInt64
+    ) async throws -> String {
+        let result = try await extensionWebView.floorpCallAsyncJavaScript(
+            """
+            const current = await browser.declarativeNetRequest.getEnabledRulesets();
+            const enableRulesetIds = requestedRulesets.filter(id => !current.includes(id));
+            const disableRulesetIds = current.filter(id => !requestedRulesets.includes(id));
+            const updateRequired = enableRulesetIds.length !== 0 || disableRulesetIds.length !== 0;
+            var updateCallCount = 0;
+            var updateCompleted = false;
+            if ( updateRequired ) {
+                updateCallCount += 1;
+                await browser.declarativeNetRequest.updateEnabledRulesets({
+                    enableRulesetIds,
+                    disableRulesetIds,
+                });
+                updateCompleted = true;
+            }
+            const after = await browser.declarativeNetRequest.getEnabledRulesets();
+            const expected = requestedRulesets.slice().sort();
+            const actual = after.slice().sort();
+            if ( JSON.stringify(actual) !== JSON.stringify(expected) ) {
+                throw new Error(`Enabled ruleset readback mismatch: ${actual} !== ${expected}`);
+            }
+            return JSON.stringify({
+                currentRulesets: current.join(','),
+                enableRulesetIds: enableRulesetIds.join(','),
+                disableRulesetIds: disableRulesetIds.join(','),
+                updateRequired,
+                updateCallCount,
+                updateCompleted,
+                afterLegacyUpdate: after.join(','),
+            });
+            """,
+            arguments: ["requestedRulesets": Self.defaultRulesets],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        guard let json = result as? String else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "optimal ruleset update returned \(String(describing: result))"
+            )
+        }
+        return json
     }
 
     private func applyRulesets(_ identifiers: [String]) async throws -> [String] {
