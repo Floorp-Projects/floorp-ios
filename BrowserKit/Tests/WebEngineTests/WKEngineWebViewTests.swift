@@ -8,7 +8,7 @@ import WebKit
 
 @MainActor
 final class WKEngineWebViewTests: XCTestCase, @unchecked Sendable {
-    private static var retainedWarmupWebViews = [WKWebView]()
+    private static var retainedWarmupObjects = [AnyObject]()
 
     private let delegate = MockWKEngineWebViewDelegate()
     private let testURL = URL(string: "https://www.example.com/")!
@@ -125,15 +125,24 @@ final class WKEngineWebViewTests: XCTestCase, @unchecked Sendable {
     }
 
     private func warmUpWebContentProcess() async throws {
-        let webView = WKWebView(frame: .zero)
+        let hostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let hostController = UIViewController()
+        hostWindow.rootViewController = hostController
+        hostWindow.makeKeyAndVisible()
+        let webView = WKWebView(frame: hostController.view.bounds)
+        hostController.view.addSubview(webView)
         do {
             try await completeNavigation(webView, timeout: 30) {
                 webView.loadHTMLString("<html><body>WebKit warmup</body></html>", baseURL: nil)
             }
+            webView.removeFromSuperview()
+            hostWindow.isHidden = true
         } catch {
             if webView.isLoading {
                 // Keep the pending document alive so teardown does not mask the timeout.
-                Self.retainedWarmupWebViews.append(webView)
+                Self.retainedWarmupObjects.append(webView)
+                Self.retainedWarmupObjects.append(hostWindow)
+                Self.retainedWarmupObjects.append(hostController)
             }
             throw error
         }
