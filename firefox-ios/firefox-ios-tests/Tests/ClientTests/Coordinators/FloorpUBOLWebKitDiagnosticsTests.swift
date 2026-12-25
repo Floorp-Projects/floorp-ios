@@ -905,6 +905,203 @@ private enum FloorpUBOLInitialRulesetUpdateValidator {
     }
 }
 
+private enum FloorpUBOLOptimalConfigInstrumentationJavaScript {
+    static func script() -> String {
+        [
+            progressPrelude,
+            storageKeyHelper,
+            storageCompletionHelper,
+            storageInvocationHelper,
+            storageMethodWrapper,
+            storageAreaInstrumentation,
+            measuredSteps,
+        ].joined(separator: "\n")
+    }
+
+    private static let progressPrelude = """
+    const stageStartedAt = performance.now();
+    const progress = { events: [] };
+    const storageOperationSequence = { value: 0 };
+    globalThis.__floorpOptimalConfigProgress = progress;
+    const mark = (name, details = {}) => {
+        progress.events.push(Object.assign({
+            name,
+            elapsedMilliseconds: Math.round(performance.now() - stageStartedAt),
+        }, details));
+    };
+    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+    """
+
+    private static let storageKeyHelper = """
+    const storageKeys = args => {
+        const first = args[0];
+        if ( typeof first === 'string' ) { return first; }
+        if ( Array.isArray(first) ) { return first.join(','); }
+        if ( first instanceof Object ) { return Object.keys(first).sort().join(','); }
+        return typeof first;
+    };
+    """
+
+    private static let storageCompletionHelper = """
+    const completeStorageOperation = (operation, keys, output) => {
+        if ( output && typeof output.then === 'function' ) {
+            mark('storage-api-pending', { operation, keys });
+            return output.then(value => {
+                mark('storage-api-resolve', { operation, keys });
+                return value;
+            }, error => {
+                mark('storage-api-reject', {
+                    operation,
+                    keys,
+                    error: error instanceof Error ? error.message : `${error}`,
+                });
+                throw error;
+            });
+        }
+        mark('storage-api-sync-return', { operation, keys });
+        return output;
+    };
+    """
+
+    private static let storageInvocationHelper = """
+    const invokeStorageMethod = (original, subject, args, operation, keys) => {
+        try {
+            return completeStorageOperation(
+                operation,
+                keys,
+                original.apply(subject, args)
+            );
+        } catch(error) {
+            mark('storage-api-sync-throw', {
+                operation,
+                keys,
+                error: error instanceof Error ? error.message : `${error}`,
+            });
+            throw error;
+        }
+    };
+    """
+
+    private static let storageMethodWrapper = """
+    const wrapStorageMethod = (areaName, area, method) => {
+        const original = area[method];
+        if ( typeof original !== 'function' ) {
+            mark('storage-api-patch-unavailable', { areaName, method });
+            return;
+        }
+        if ( original.floorpOptimalInstrumented === true ) {
+            mark('storage-api-patch-existing', { areaName, method });
+            return;
+        }
+        const wrapped = function(...args) {
+            storageOperationSequence.value += 1;
+            const operation = `${areaName}.${method}#${storageOperationSequence.value}`;
+            const keys = storageKeys(args);
+            mark('storage-api-start', { operation, keys });
+            return invokeStorageMethod(original, this, args, operation, keys);
+        };
+        wrapped.floorpOptimalInstrumented = true;
+        try {
+            area[method] = wrapped;
+            mark(
+                area[method] === wrapped
+                    ? 'storage-api-patch-complete'
+                    : 'storage-api-patch-not-retained',
+                { areaName, method }
+            );
+        } catch(error) {
+            mark('storage-api-patch-failed', {
+                areaName,
+                method,
+                error: error instanceof Error ? error.message : `${error}`,
+            });
+        }
+    };
+    """
+
+    private static let storageAreaInstrumentation = """
+    const instrumentStorageArea = areaName => {
+        const area = browser.storage?.[areaName];
+        if ( area instanceof Object === false ) {
+            mark('storage-api-patch-unavailable', { areaName });
+            return;
+        }
+        for ( const method of [ 'get', 'set', 'remove' ] ) {
+            wrapStorageMethod(areaName, area, method);
+        }
+    };
+    """
+
+    private static let measuredSteps = """
+    mark('stage-start');
+    mark('import-config-start');
+    const config = await import(browser.runtime.getURL('js/config.js'));
+    mark('import-config-complete');
+    instrumentStorageArea('local');
+    instrumentStorageArea('session');
+    mark('ruleset-config-assign-start');
+    config.rulesetConfig.enabledRulesets = requestedRulesets;
+    config.rulesetConfig.strictBlockMode = false;
+    mark('ruleset-config-assign-complete');
+    mark('save-ruleset-config-start');
+    await config.saveRulesetConfig();
+    mark('save-ruleset-config-complete');
+    mark('set-developer-mode-message-start');
+    let developerModeSettled = false;
+    const developerModePromise = browser.runtime.sendMessage({
+        what: 'setDeveloperMode',
+        state: true,
+    }).then(value => {
+        developerModeSettled = true;
+        mark('set-developer-mode-message-complete');
+        return value;
+    }, error => {
+        developerModeSettled = true;
+        mark('set-developer-mode-message-reject', {
+            error: error instanceof Error ? error.message : `${error}`,
+        });
+        throw error;
+    });
+    for (let pendingSeconds = 0; developerModeSettled === false; pendingSeconds += 1) {
+        const outcome = await Promise.race([
+            developerModePromise.then(( ) => 'settled'),
+            delay(1000).then(( ) => 'pending'),
+        ]);
+        if ( outcome === 'settled' ) { break; }
+        const seconds = pendingSeconds + 1;
+        mark('set-developer-mode-message-pending', { seconds });
+        if ( seconds % 5 !== 0 ) { continue; }
+        mark('developer-mode-control-probe-start', { seconds });
+        const probe = await Promise.race([
+            browser.runtime.sendMessage({ what: 'getCurrentConfig' }).then(value => ({
+                state: 'resolved',
+                developerMode: value?.developerMode === true,
+            }), error => ({
+                state: 'rejected',
+                error: error instanceof Error ? error.message : `${error}`,
+            })),
+            delay(1000).then(( ) => ({ state: 'timed-out' })),
+        ]);
+        mark('developer-mode-control-probe-result', { seconds, ...probe });
+    }
+    await developerModePromise;
+    mark('import-filter-manager-start');
+    const filterManager = await import(browser.runtime.getURL('js/filter-manager.js'));
+    mark('import-filter-manager-complete');
+    mark('remove-custom-filters-start');
+    await filterManager.removeAllCustomFilters('localhost');
+    mark('remove-custom-filters-complete');
+    mark('import-scripting-manager-start');
+    const scriptingManager = await import(browser.runtime.getURL('js/scripting-manager.js'));
+    mark('import-scripting-manager-complete');
+    mark('add-custom-filters-start');
+    await filterManager.addCustomFilters('localhost', selectors);
+    mark('add-custom-filters-complete');
+    mark('stage-complete');
+    return true;
+    """
+}
+
 @MainActor
 private final class FloorpUBOLReleaseAcceptanceSession {
     private static let defaultRulesets = ["ublock-filters", "easylist", "easyprivacy"]
@@ -1590,27 +1787,17 @@ private final class FloorpUBOLReleaseAcceptanceSession {
         )
         print("FLOORP_UBOL_OPTIMAL_DIAG legacy=\(legacyUpdate)")
 
-        _ = try await measureOptimalStage("optimal-config-and-custom-filters") {
-            try await extensionWebView.floorpCallAsyncJavaScript(
-                """
-                const config = await import(browser.runtime.getURL('js/config.js'));
-                config.rulesetConfig.enabledRulesets = requestedRulesets;
-                config.rulesetConfig.strictBlockMode = false;
-                await config.saveRulesetConfig();
-                await browser.runtime.sendMessage({ what: 'setDeveloperMode', state: true });
-                const filterManager = await import(browser.runtime.getURL('js/filter-manager.js'));
-                await filterManager.removeAllCustomFilters('localhost');
-                const scriptingManager = await import(browser.runtime.getURL('js/scripting-manager.js'));
-                await filterManager.addCustomFilters('localhost', selectors);
-                return true;
-                """,
-                arguments: [
-                    "requestedRulesets": Self.defaultRulesets,
-                    "selectors": selectors
-                ],
-                contentWorld: .page,
-                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
-            )
+        do {
+            _ = try await measureOptimalStage("optimal-config-and-custom-filters") {
+                try await runInstrumentedOptimalConfig(
+                    selectors: selectors,
+                    timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
+                )
+            }
+            await printOptimalConfigProgress(context: "completed")
+        } catch {
+            await printOptimalConfigProgress(context: "failed")
+            throw error
         }
 
         _ = try await measureOptimalStage("dynamic-session-rules") {
@@ -1648,6 +1835,35 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             containing: ["css-specific", "css-user", "ublock-filters.main", "ublock-filters.isolated"]
         )
         return level
+    }
+
+    private func runInstrumentedOptimalConfig(
+        selectors: [String],
+        timeoutNanoseconds: UInt64
+    ) async throws -> Any? {
+        try await extensionWebView.floorpCallAsyncJavaScript(
+            FloorpUBOLOptimalConfigInstrumentationJavaScript.script(),
+            arguments: [
+                "requestedRulesets": Self.defaultRulesets,
+                "selectors": selectors
+            ],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+    }
+
+    private func printOptimalConfigProgress(context: String) async {
+        do {
+            let raw = try await extensionWebView.floorpCallAsyncJavaScript(
+                "return JSON.stringify(globalThis.__floorpOptimalConfigProgress || { events: [] });",
+                arguments: [:],
+                contentWorld: .page,
+                timeoutNanoseconds: 5_000_000_000
+            )
+            print("FLOORP_UBOL_OPTIMAL_PROGRESS context=\(context) progress=\(String(describing: raw))")
+        } catch {
+            print("FLOORP_UBOL_OPTIMAL_PROGRESS context=\(context) probeError=\(error.localizedDescription)")
+        }
     }
 
     private func measureOptimalStage<StageResult>(
