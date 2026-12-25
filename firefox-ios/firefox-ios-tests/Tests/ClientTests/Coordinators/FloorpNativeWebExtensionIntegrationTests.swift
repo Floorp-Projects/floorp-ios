@@ -8587,6 +8587,16 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             const manager = await import(browser.runtime.getURL('js/filter-manager.js'));
             const ui = await import(browser.runtime.getURL('js/filter-manager-ui.js'));
             const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+            const waitForHostnameEditor = async hostname => {
+                const selector = `li.hostname[data-ugly="${hostname}"] span.hostname`;
+                const startedAt = performance.now();
+                while (performance.now() - startedAt < 25000) {
+                    const target = document.querySelector(selector);
+                    if (target) { return target; }
+                    await delay(50);
+                }
+                throw new Error('Timed out waiting for custom-filter hostname editor');
+            };
             const entries = async () => new Map(
                 await ext.sendMessage({ what: 'getAllCustomFilters' })
             );
@@ -8640,11 +8650,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             document.querySelector(
                 '#dashboard-nav .tabButton[data-pane="filters"]'
             ).click();
-            await delay(400);
-            let hostnameTarget = document.querySelector(
-                `li.hostname[data-ugly="${uiOldHostname}"] span.hostname`
-            );
-            if (!hostnameTarget) { throw new Error('Missing custom-filter hostname editor'); }
+            let hostnameTarget = await waitForHostnameEditor(uiOldHostname);
             hostnameTarget.textContent = uiNewHostname;
             let uiError = '';
             try {
@@ -8661,9 +8667,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             const committingCleared = document.body.classList.contains('committing') === false;
             const visibleError = document.querySelector('#runtimeError')?.textContent || '';
             const uiOldRetained = afterUIFailure.get(uiOldHostname)?.includes(selector) === true;
-            hostnameTarget = document.querySelector(
-                `li.hostname[data-ugly="${uiOldHostname}"] span.hostname`
-            );
+            hostnameTarget = await waitForHostnameEditor(uiOldHostname);
             hostnameTarget.textContent = uiNewHostname;
             const uiRetry = await ui.onHostnameChanged(
                 hostnameTarget,
