@@ -22,6 +22,21 @@ env:
   CONFIGURATION: Fennec_Testing
   SIMULATOR_NAME: iPhone 17
   SIMULATOR_OS: "26.2"
+  FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS: |
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLMatchedRulesRoutesThroughProductionHostInBothPrivacyRealms
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLReconcilesSentinellessChangedContentScripts
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLStorageRetryAndScriptConvergenceRecoverPartialFailures
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testClosingUBOLOptionsInvalidatesSameRealmNavigationReadiness
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testColdRestoreMigratesPreviousFloorpUBOLPackagesToTheCurrentBuild
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testMainMenuSelectsDarkReaderFromTwoActionPickerAndPresentsInteractivePopup
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testNavigationReadinessRejectsFocusChangeAfterEarlierCandidate
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringLaterCandidate
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringUBlockProbe
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testUBOLNavigationReadinessCachesOnlySuccessfulRealmProbes
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testUBOLReadinessRetriesTransientWebKitProbeFailuresWithFreshAttempts
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testUBOLReadinessRetriesUntilConcurrentTopologyChangesSettle
+    ClientTests/FloorpNativeWebExtensionIntegrationTests/testUBOLReenableWaitsForColdLaunchAfterDisable
   WEBEXTENSION_XCODE_VERSION: "26.3"
   WEBEXTENSION_XCODE_BUILD: "17C529"
   WEBEXTENSION_BUILD_RUNTIME_OS: "26.2"
@@ -74,8 +89,8 @@ jobs:
 
   build-and-test:
     name: Build and unit test
-    runs-on: macos-26
-    timeout-minutes: 150
+    runs-on: macos-26-intel
+    timeout-minutes: 300
 
     steps:
       - name: Check out source
@@ -124,6 +139,47 @@ jobs:
             -s scripts/native-webextensions/tests \
             -p 'test_*.py'
           python3 scripts/native-webextensions/verify_bundled_extensions.py
+
+      - name: Validate heavy native WebExtension cold test selectors
+        run: |
+          set -euo pipefail
+          source_path="firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpNativeWebExtensionIntegrationTests.swift"
+          plan_path="firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan"
+          selectors_file="$RUNNER_TEMP/floorp-heavy-native-webextension-cold-tests.txt"
+          selector_count=0
+          : > "$selectors_file"
+
+          while IFS= read -r test_identifier; do
+            [[ -n "$test_identifier" ]] || continue
+            selector_count=$((selector_count + 1))
+            printf '%s\n' "$test_identifier" >> "$selectors_file"
+            if [[ ! "$test_identifier" =~ ^ClientTests/FloorpNativeWebExtensionIntegrationTests/test[A-Za-z0-9_]+$ ]]; then
+              echo "::error::Heavy native WebExtension cold-test selector has an unexpected target, suite, or method shape: $test_identifier"
+              exit 1
+            fi
+            test_method="${test_identifier##*/}"
+            if ! grep -Eq "func[[:space:]]+${test_method}[[:space:]]*\(\)" "$source_path"; then
+              echo "::error::$test_identifier is missing from $source_path"
+              exit 1
+            fi
+            plan_selection_count="$(grep -F -c "FloorpNativeWebExtensionIntegrationTests/${test_method}()" "$plan_path" || true)"
+            if [[ "$plan_selection_count" -ne 1 ]]; then
+              echo "::error::$test_identifier must be selected exactly once in $plan_path (found $plan_selection_count)"
+              exit 1
+            fi
+          done <<< "$FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS"
+
+          if [[ "$selector_count" -eq 0 ]]; then
+            echo "::error::Heavy native WebExtension cold-test selector list is empty"
+            exit 1
+          fi
+          duplicate_selectors="$(sort "$selectors_file" | uniq -d)"
+          if [[ -n "$duplicate_selectors" ]]; then
+            printf '::error::Heavy native WebExtension cold-test selector list contains duplicate entries:\n%s\n' \
+              "$duplicate_selectors"
+            exit 1
+          fi
+          printf 'Validated %s heavy native WebExtension cold tests\n' "$selector_count"
 
       - name: Select Xcode
         run: |
@@ -376,9 +432,21 @@ jobs:
           retention-days: 7
 
       - name: Run unit tests
-        timeout-minutes: 60
+        timeout-minutes: 90
         run: |
           set -o pipefail
+          heavy_skip_arguments=()
+          heavy_test_count=0
+          while IFS= read -r heavy_test; do
+            [[ -n "$heavy_test" ]] || continue
+            heavy_skip_arguments+=("-skip-testing:$heavy_test")
+            heavy_test_count=$((heavy_test_count + 1))
+          done <<< "$FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS"
+          if [[ "$heavy_test_count" -eq 0 ]]; then
+            echo "::error::Heavy native WebExtension cold-test selector list is empty"
+            exit 1
+          fi
+
           xcodebuild test-without-building \
             -project "$PROJECT_PATH" \
             -scheme "$SCHEME" \
@@ -396,6 +464,7 @@ jobs:
             -retry-tests-on-failure \
             -test-iterations 2 \
             -test-repetition-relaunch-enabled YES \
+            "${heavy_skip_arguments[@]}" \
             -skip-testing:ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLBlocksProductionHostTabsAndRendersDashboard \
             -resultBundlePath "$RUNNER_TEMP/FloorpCI.xcresult" \
             CODE_SIGN_IDENTITY= \
@@ -409,6 +478,75 @@ jobs:
             echo "::error::Unit-test host resolved an AppContainer dependency after teardown"
             exit 1
           fi
+
+      - name: Run heavy native WebExtension cold tests
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          log_path="$RUNNER_TEMP/native-webextension-cold.log"
+          heavy_only_arguments=()
+          heavy_test_count=0
+          while IFS= read -r heavy_test; do
+            [[ -n "$heavy_test" ]] || continue
+            heavy_only_arguments+=("-only-testing:$heavy_test")
+            heavy_test_count=$((heavy_test_count + 1))
+          done <<< "$FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS"
+          if [[ "$heavy_test_count" -eq 0 ]]; then
+            echo "::error::Heavy native WebExtension cold-test selector list is empty"
+            exit 1
+          fi
+
+          xcodebuild test-without-building \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination "$DESTINATION" \
+            -testPlan FloorpCI \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -skipMacroValidation \
+            "${heavy_only_arguments[@]}" \
+            -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 720 \
+            -maximum-test-execution-time-allowance 720 \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -test-repetition-relaunch-enabled YES \
+            -resultBundlePath "$RUNNER_TEMP/FloorpNativeWebExtensionCold.xcresult" \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$log_path"
+
+          if grep -Fq \
+            "Fatal error: No definition registered for type:" \
+            "$log_path"; then
+            echo "::error::Heavy native WebExtension cold-test host resolved an AppContainer dependency after teardown"
+            exit 1
+          fi
+
+          while IFS= read -r heavy_test; do
+            [[ -n "$heavy_test" ]] || continue
+            test_method="${heavy_test##*/}"
+            if ! grep -Fq "${test_method}]' passed" "$log_path"; then
+              echo "::error::$heavy_test did not execute and pass"
+              exit 1
+            fi
+          done <<< "$FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS"
+
+      - name: Upload heavy native WebExtension cold-test result
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: floorp-native-webextension-cold-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult
+            ${{ runner.temp }}/native-webextension-cold.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Run uBlock Origin Lite production-host integration
         timeout-minutes: 15
@@ -527,6 +665,7 @@ jobs:
           check_webkit_lifecycle_log "$RUNNER_TEMP/favicon-cache-stability.log"
           check_webkit_lifecycle_log "$RUNNER_TEMP/webview-observer-stability.log"
           check_webkit_lifecycle_log "$RUNNER_TEMP/test.log"
+          check_webkit_lifecycle_log "$RUNNER_TEMP/native-webextension-cold.log"
           check_webkit_lifecycle_log "$RUNNER_TEMP/ubol-production-host.log"
           check_webkit_lifecycle_log "$RUNNER_TEMP/ubol-release-acceptance.log"
 
@@ -566,6 +705,8 @@ jobs:
             ${{ runner.temp }}/webview-observer-stability-tests.json
             ${{ runner.temp }}/FloorpWebViewObserverStability.xcresult
             ${{ runner.temp }}/test.log
+            ${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult
+            ${{ runner.temp }}/native-webextension-cold.log
             ${{ runner.temp }}/ubol-production-host.log
             ${{ runner.temp }}/ubol-release-acceptance.log
             ${{ runner.temp }}/FloorpCI.xcresult
@@ -575,7 +716,7 @@ jobs:
 
   webextension-os-matrix:
     name: Native WebExtensions iOS 18.4 and 26.0 acceptance
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 180
 
     steps:

@@ -87,12 +87,14 @@ class FloorpWebExtensionOSMatrixContractTests(unittest.TestCase):
             self.assertIn(declaration, self.workflow)
             self.assertEqual(self.workflow.count(declaration), 1)
 
-        self.assertIn("runs-on: macos-15", self.job)
+        self.assertIn("runs-on: macos-15-intel", self.job)
         self.assertIn("timeout-minutes: 180", self.job)
         build_job = self.workflow.split("\n  build-and-test:\n", 1)[1].split(
             "\n  webextension-os-matrix:\n", 1
         )[0]
-        self.assertIn("timeout-minutes: 150", build_job)
+        self.assertIn("runs-on: macos-26-intel", build_job)
+        self.assertIn("timeout-minutes: 300", build_job)
+        self.assertIn("      - name: Run unit tests\n        timeout-minutes: 90", build_job)
         self.assertNotIn("timeout-minutes: 180", build_job)
         self.assertNotIn("continue-on-error:", self.job)
 
@@ -954,7 +956,7 @@ run_command_with_timeout() {
         normalized_documentation = " ".join(self.documentation.split())
         for documented_contract in (
             "Native WebExtensions iOS 18.4 and 26.0 acceptance",
-            "`macos-15` with Xcode 26.3 selected from `.xcode-version`",
+            "`macos-15-intel` with Xcode 26.3 selected from `.xcode-version`",
             "either test simulator runtime is installed",
             "obtains exact iOS 18.4 and iOS 26.0 runtimes on demand",
             "Xcode 16.3 for iOS 18.4 and Xcode 26.0.1 for iOS 26.0",

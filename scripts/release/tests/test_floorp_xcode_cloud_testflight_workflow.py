@@ -101,6 +101,41 @@ class FloorpXcodeCloudTestFlightWorkflowTests(unittest.TestCase):
         self.assertIn("render-floorp-app-review-notes.py", self.text)
         self.assertIn("floorp-app-review-notes.json", self.text)
 
+    def test_exact_build_is_submitted_to_existing_public_link_group(self):
+        self.assertIn(
+            'FLOORP_TESTFLIGHT_PUBLIC_LINK: "https://testflight.apple.com/join/gW81VhH9"',
+            self.text,
+        )
+        credentials = self.text.index("Prepare App Store Connect API key")
+        resolve = self.text.index("Resolve existing external beta group")
+        trigger = self.text.index("Start Xcode Cloud and wait for completion")
+        notes = self.text.index("Materialize source-bound App Review notes")
+        submit = self.text.index("Submit exact build to existing external beta group")
+        upload = self.text.index("Upload source-bound deployment receipt")
+        self.assertLess(credentials, resolve)
+        self.assertLess(resolve, trigger)
+        self.assertLess(trigger, notes)
+        self.assertLess(notes, submit)
+        self.assertLess(submit, upload)
+        self.assertIn("resolve-floorp-external-beta-group.py", self.text)
+        self.assertIn('"$FLOORP_TESTFLIGHT_PUBLIC_LINK"', self.text)
+        block = self.text.split(
+            "      - name: Submit exact build to existing external beta group\n", 1
+        )[1].split("\n      - name:", 1)[0]
+        self.assertIn("submit-floorp-external-beta.sh", block)
+        self.assertIn("--authorize-mutation", block)
+        self.assertIn("--expected-source-sha \"$GITHUB_SHA\"", block)
+        self.assertIn("--build-id \"$FLOORP_ASC_BUILD_ID\"", block)
+        self.assertIn("--external-group-id \"$group_id\"", block)
+        self.assertNotIn("POST /v1/betaGroups", block)
+        for retained in (
+            "floorp-external-beta-group.json",
+            "floorp-external-beta-before.json",
+            "floorp-external-beta-after.json",
+            "floorp-external-beta-result.json",
+        ):
+            self.assertIn(retained, self.text)
+
     def test_exact_xcode_cloud_binaries_are_downloaded_verified_and_retained(self):
         trigger = self.text.index("Start Xcode Cloud and wait for completion")
         verify = self.text.index(
