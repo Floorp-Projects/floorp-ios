@@ -1905,6 +1905,12 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             expectedRulesets: Self.defaultRulesets,
             requiredRemovedRuleset: Self.initialUpdateProofRemovedRuleset
         )
+        _ = try await measureOptimalStage("post-legacy-readiness") {
+            try await Self.waitUntilBackgroundIsReady(
+                in: extensionWebView,
+                timeoutNanoseconds: remainingTimeout()
+            )
+        }
         return json
     }
 
@@ -2974,12 +2980,20 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             contentWorld: .page,
             timeoutNanoseconds: timeoutNanoseconds
         )
-        guard let readiness = result as? [String: Any],
-              readiness["ready"] as? Bool == true,
-              readiness["version"] as? String
-                == FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion else {
+        let readiness = result as? [String: Any]
+        let readinessIsTyped = readiness != nil
+        let readinessIsReady = readiness?["ready"] as? Bool == true
+        let readinessVersionMatches = readiness?["version"] as? String
+            == FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+        let reconciliationStillRequired = readiness?["foregroundReconciliationRequired"] as? Bool == true
+        guard readinessIsTyped,
+              readinessIsReady,
+              readinessVersionMatches,
+              !reconciliationStillRequired else {
             throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
-                "uBO Lite background readiness returned \(String(describing: result))"
+                "uBO Lite background readiness did not settle: typed=\(readinessIsTyped) "
+                    + "ready=\(readinessIsReady) versionMatches=\(readinessVersionMatches) "
+                    + "reconciliationRequired=\(reconciliationStillRequired)"
             )
         }
     }

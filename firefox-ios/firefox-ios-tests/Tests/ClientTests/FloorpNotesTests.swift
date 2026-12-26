@@ -3948,44 +3948,82 @@ final class FloorpRichTextWebEditorViewTests: XCTestCase {
         let editor = FloorpRichTextWebEditorView()
         editor.load(document: document, session: session, isDirty: false)
         _ = try await editor.snapshot(expectedSession: session)
-        editor.setJavaScriptRequestTimeoutForTesting(40_000_000)
+        XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertFalse(editor.preservesJavaScriptDocumentForTesting)
+        XCTAssertEqual(editor.retiredJavaScriptRequestCountForTesting, 0)
         _ = try await editor.evaluateJavaScriptForTesting(
             "window.floorpOriginalApplyCommand = window.floorpApplyCommand;"
-                + "window.floorpApplyCommand = () => new Promise(() => {}); true;"
+                + "window.floorpOriginalSetEditable = window.floorpSetEditable;"
+                + "window.floorpOriginalSnapshot = window.floorpSnapshot;"
+                + "window.floorpApplyCommandPromise = new Promise(resolve => {"
+                + "window.floorpResolveApplyCommand = resolve;"
+                + "});"
+                + "window.floorpSetEditablePromise = new Promise(resolve => {"
+                + "window.floorpResolveSetEditable = resolve;"
+                + "});"
+                + "window.floorpSnapshotPromise = new Promise(resolve => {"
+                + "window.floorpResolveSnapshot = resolve;"
+                + "});"
+                + "window.floorpApplyCommand = () => window.floorpApplyCommandPromise;"
+                + "window.floorpSetEditable = () => window.floorpSetEditablePromise;"
+                + "window.floorpSnapshot = () => window.floorpSnapshotPromise; true;"
         )
+        editor.setJavaScriptRequestTimeoutForTesting(40_000_000)
         let command = try FloorpRichTextCommandPlanner.plan(
             .insertImage(FloorpRichTextImage(source: safePNGDataURL, alt: "timeout")),
             for: document,
             session: session
         )
 
-        let didSend = await send(command, to: editor)
-        XCTAssertFalse(didSend)
+        let commandResult = await sendResult(command, to: editor)
+        switch commandResult {
+        case .success:
+            XCTFail("Expected apply command to time out")
+        case .failure(let error):
+            XCTAssertEqual(String(describing: error), "javaScriptRequestTimedOut")
+        }
         XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertTrue(editor.preservesJavaScriptDocumentForTesting)
+        XCTAssertEqual(editor.retiredJavaScriptRequestCountForTesting, 1)
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
 
-        _ = try await editor.evaluateJavaScriptForTesting(
-            "window.floorpApplyCommand = window.floorpOriginalApplyCommand;"
-                + "window.floorpOriginalSetEditable = window.floorpSetEditable;"
-                + "window.floorpSetEditable = () => new Promise(() => {}); true;"
-        )
         do {
             try await editor.setEditableAndWait(false)
             XCTFail("Expected setEditableAndWait to time out")
-        } catch {}
+        } catch {
+            XCTAssertEqual(String(describing: error), "javaScriptRequestTimedOut")
+        }
         XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertEqual(editor.retiredJavaScriptRequestCountForTesting, 2)
 
-        _ = try await editor.evaluateJavaScriptForTesting(
-            "window.floorpSetEditable = window.floorpOriginalSetEditable;"
-                + "window.floorpOriginalSnapshot = window.floorpSnapshot;"
-                + "window.floorpSnapshot = () => new Promise(() => {}); true;"
-        )
         do {
             _ = try await editor.snapshot(expectedSession: session)
             XCTFail("Expected snapshot to time out")
-        } catch {}
+        } catch {
+            XCTAssertEqual(String(describing: error), "javaScriptRequestTimedOut")
+        }
         XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertEqual(editor.retiredJavaScriptRequestCountForTesting, 3)
+
+        editor.setJavaScriptRequestTimeoutForTesting(5_000_000_000)
+        _ = try await editor.evaluateJavaScriptForTesting(
+            "window.floorpResolveApplyCommand(null);"
+                + "window.floorpResolveSetEditable(true);"
+                + "window.floorpResolveSnapshot(null);"
+                + "window.floorpApplyCommand = window.floorpOriginalApplyCommand;"
+                + "window.floorpSetEditable = window.floorpOriginalSetEditable;"
+                + "window.floorpSnapshot = window.floorpOriginalSnapshot;"
+                + "delete window.floorpApplyCommandPromise;"
+                + "delete window.floorpResolveApplyCommand;"
+                + "delete window.floorpSetEditablePromise;"
+                + "delete window.floorpResolveSetEditable;"
+                + "delete window.floorpSnapshotPromise;"
+                + "delete window.floorpResolveSnapshot; true;"
+        )
+        try await waitUntil { editor.retiredJavaScriptRequestCountForTesting == 0 }
+        XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertTrue(editor.preservesJavaScriptDocumentForTesting)
     }
 
     func testClosePreservesFireAndForgetJavaScriptCallbackOwner() async throws {
@@ -4020,22 +4058,52 @@ final class FloorpRichTextWebEditorViewTests: XCTestCase {
         editor.load(document: document, session: session, isDirty: false)
         _ = try await editor.snapshot(expectedSession: session)
         editor.setJavaScriptRequestTimeoutForTesting(5_000_000_000)
+        editor.stallNextInitialNavigationAttemptsForTesting(
+            attempts: 1,
+            timeoutNanoseconds: 5_000_000_000
+        )
         _ = try await editor.evaluateJavaScriptForTesting(
-            "window.floorpApplyCommand = () => new Promise(() => {}); true;"
+            "window.floorpOriginalApplyCommand = window.floorpApplyCommand;"
+                + "window.floorpApplyCommandPromise = new Promise(resolve => {"
+                + "window.floorpResolveApplyCommand = resolve;"
+                + "});"
+                + "window.floorpApplyCommand = () => window.floorpApplyCommandPromise; true;"
         )
         let command = try FloorpRichTextCommandPlanner.plan(
             .insertImage(FloorpRichTextImage(source: safePNGDataURL, alt: "terminated")),
             for: document,
             session: session
         )
-        let sendTask = Task { @MainActor in await send(command, to: editor) }
+        let sendTask = Task { @MainActor in
+            let result = await sendResult(command, to: editor)
+            switch result {
+            case .success:
+                return (didSend: true, errorDescription: "")
+            case .failure(let error):
+                return (didSend: false, errorDescription: String(describing: error))
+            }
+        }
         try await waitUntil { editor.pendingJavaScriptRequestCountForTesting == 1 }
 
         editor.simulateWebContentProcessTerminationForTesting()
 
-        let didSend = await sendTask.value
-        XCTAssertFalse(didSend)
+        let outcome = await sendTask.value
+        XCTAssertFalse(outcome.didSend)
+        XCTAssertEqual(outcome.errorDescription, "webContentProcessTerminated")
         XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertTrue(editor.preservesJavaScriptDocumentForTesting)
+        XCTAssertEqual(editor.retiredJavaScriptRequestCountForTesting, 1)
+
+        _ = try await editor.evaluateJavaScriptForTesting(
+            "window.floorpResolveApplyCommand(null);"
+                + "window.floorpApplyCommand = window.floorpOriginalApplyCommand;"
+                + "delete window.floorpApplyCommandPromise;"
+                + "delete window.floorpResolveApplyCommand; true;"
+        )
+        try await waitUntil { editor.retiredJavaScriptRequestCountForTesting == 0 }
+        XCTAssertEqual(editor.pendingJavaScriptRequestCountForTesting, 0)
+        XCTAssertTrue(editor.preservesJavaScriptDocumentForTesting)
+        editor.invalidate()
     }
 
     func testImageInsertionTargetsCursorAndFailureLeavesExistingImagesUntouched() async throws {
