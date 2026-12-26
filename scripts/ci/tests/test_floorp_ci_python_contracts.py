@@ -1,5 +1,7 @@
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -7,6 +9,30 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+NATIVE_WEBEXTENSION_TEST_PREFIX = (
+    "ClientTests/FloorpNativeWebExtensionIntegrationTests/"
+)
+HEAVY_NATIVE_WEBEXTENSION_TESTS = tuple(
+    NATIVE_WEBEXTENSION_TEST_PREFIX + name
+    for name in (
+        "testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI",
+        "testBundledUBOLMatchedRulesRoutesThroughProductionHostInBothPrivacyRealms",
+        "testBundledUBOLReconcilesSentinellessChangedContentScripts",
+        "testBundledUBOLStorageRetryAndScriptConvergenceRecoverPartialFailures",
+        "testClosingUBOLOptionsInvalidatesSameRealmNavigationReadiness",
+        "testColdRestoreMigratesPreviousFloorpUBOLPackagesToTheCurrentBuild",
+        "testMainMenuSelectsDarkReaderFromTwoActionPickerAndPresentsInteractivePopup",
+        "testNavigationReadinessRejectsFocusChangeAfterEarlierCandidate",
+        "testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringLaterCandidate",
+        "testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringUBlockProbe",
+        "testUBOLNavigationReadinessCachesOnlySuccessfulRealmProbes",
+        "testUBOLReadinessRetriesUntilConcurrentTopologyChangesSettle",
+        "testUBOLReenableWaitsForColdLaunchAfterDisable",
+    )
+)
+HEAVY_NATIVE_WEBEXTENSION_ENV = "FLOORP_HEAVY_NATIVE_WEBEXTENSION_TESTS"
 
 
 class FloorpCIPythonContractTests(unittest.TestCase):
@@ -20,6 +46,30 @@ class FloorpCIPythonContractTests(unittest.TestCase):
     def _webkit_lifecycle_guard_script(guard):
         run_marker = "        run: |\n"
         return textwrap.dedent(guard.split(run_marker, 1)[1])
+
+    @staticmethod
+    def _step(workflow, name):
+        marker = f"      - name: {name}\n"
+        remainder = workflow.split(marker, 1)[1]
+        boundary = re.search(r"\n(?=      - name:|  [A-Za-z0-9_-]+:)", remainder)
+        return remainder[: boundary.start()] if boundary else remainder
+
+    @staticmethod
+    def _step_script(step):
+        return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+    @staticmethod
+    def _heavy_selectors(workflow):
+        marker = f"  {HEAVY_NATIVE_WEBEXTENSION_ENV}: |"
+        lines = workflow.splitlines()
+        start = lines.index(marker)
+        selectors = []
+        for line in lines[start + 1:]:
+            if line.startswith("    ") and line.strip():
+                selectors.append(line.strip())
+                continue
+            break
+        return selectors
 
     def test_primary_ci_runs_release_contract_suites(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -64,6 +114,339 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         )
         self.assertLess(isolated, acceptance)
 
+    def test_heavy_native_webextension_cold_tests_have_a_single_source_of_truth(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        selectors = self._heavy_selectors(workflow)
+        production_host_test = (
+            NATIVE_WEBEXTENSION_TEST_PREFIX
+            + "testBundledUBOLBlocksProductionHostTabsAndRendersDashboard"
+        )
+        source = (
+            ROOT
+            / "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/"
+            "FloorpNativeWebExtensionIntegrationTests.swift"
+        ).read_text()
+        plan = json.loads(
+            (ROOT / "firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan").read_text()
+        )
+        selected = {
+            test
+            for target in plan["testTargets"]
+            if target["target"]["name"] == "ClientTests"
+            for test in target.get("selectedTests", [])
+        }
+
+        primary_scope = workflow.split("\n  webextension-os-matrix:\n", 1)[0]
+        self.assertEqual(workflow.count(f"  {HEAVY_NATIVE_WEBEXTENSION_ENV}: |"), 1)
+        self.assertEqual(selectors, list(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertEqual(len(selectors), len(set(selectors)))
+        self.assertNotIn(production_host_test, selectors)
+        for selector in selectors:
+            method = selector.rsplit("/", 1)[1]
+            self.assertEqual(
+                primary_scope.count(selector),
+                1,
+                f"{selector} must only appear in the shared selector list",
+            )
+            self.assertRegex(source, rf"func\s+{re.escape(method)}\s*\(\)")
+            self.assertIn(
+                f"FloorpNativeWebExtensionIntegrationTests/{method}()",
+                selected,
+            )
+
+    def test_heavy_native_webextension_selector_validation_fails_closed(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        step = self._step(workflow, "Validate heavy native WebExtension cold test selectors")
+        script = self._step_script(step)
+        source_relative = Path(
+            "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/"
+            "FloorpNativeWebExtensionIntegrationTests.swift"
+        )
+        plan_relative = Path("firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan")
+        selector_text = "\n".join(HEAVY_NATIVE_WEBEXTENSION_TESTS) + "\n"
+
+        def copy_inputs(directory):
+            for relative in (source_relative, plan_relative):
+                destination = directory / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text((ROOT / relative).read_text())
+
+        def run_validation(directory, selectors=selector_text):
+            environment = os.environ.copy()
+            environment[HEAVY_NATIVE_WEBEXTENSION_ENV] = selectors
+            environment["RUNNER_TEMP"] = str(directory)
+            return subprocess.run(
+                ["bash", "-c", script],
+                cwd=directory,
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        syntax = subprocess.run(
+            ["bash", "-n", "-c", script], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            result = run_validation(directory)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"Validated {len(HEAVY_NATIVE_WEBEXTENSION_TESTS)}", result.stdout)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            result = run_validation(directory, selectors="")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("empty", result.stdout + result.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            duplicated = selector_text + HEAVY_NATIVE_WEBEXTENSION_TESTS[0] + "\n"
+            result = run_validation(directory, selectors=duplicated)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("duplicate", result.stdout + result.stderr)
+
+        first_method = HEAVY_NATIVE_WEBEXTENSION_TESTS[0].rsplit("/", 1)[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            source_path = directory / source_relative
+            source_path.write_text(
+                source_path.read_text().replace(
+                    f"func {first_method}()", f"func {first_method}Renamed()", 1
+                )
+            )
+            result = run_validation(directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing from", result.stdout + result.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            plan_path = directory / plan_relative
+            plan_path.write_text(
+                plan_path.read_text().replace(first_method, "RenamedSelector", 1)
+            )
+            result = run_validation(directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FloorpCI.xctestplan", result.stdout + result.stderr)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            copy_inputs(directory)
+            plan_path = directory / plan_relative
+            selected_entry = f"FloorpNativeWebExtensionIntegrationTests/{first_method}()"
+            plan_lines = plan_path.read_text().splitlines()
+            selected_index = next(
+                index for index, line in enumerate(plan_lines) if selected_entry in line
+            )
+            plan_lines.insert(selected_index + 1, plan_lines[selected_index])
+            plan_path.write_text("\n".join(plan_lines) + "\n")
+            result = run_validation(directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exactly once", result.stdout + result.stderr)
+
+    def test_heavy_native_webextension_cold_lane_preserves_the_broad_contract(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        unit_step = self._step(workflow, "Run unit tests")
+        cold_step = self._step(workflow, "Run heavy native WebExtension cold tests")
+        upload_step = self._step(workflow, "Upload heavy native WebExtension cold-test result")
+        production_step = self._step(
+            workflow, "Run uBlock Origin Lite production-host integration"
+        )
+        diagnostics_step = self._step(workflow, "Upload diagnostics")
+        production_host_test = (
+            NATIVE_WEBEXTENSION_TEST_PREFIX
+            + "testBundledUBOLBlocksProductionHostTabsAndRendersDashboard"
+        )
+
+        self.assertLess(
+            workflow.index("      - name: Run unit tests\n"),
+            workflow.index("      - name: Run heavy native WebExtension cold tests\n"),
+        )
+        self.assertLess(
+            workflow.index("      - name: Run heavy native WebExtension cold tests\n"),
+            workflow.index("      - name: Run uBlock Origin Lite production-host integration\n"),
+        )
+        self.assertIn("timeout-minutes: 90", unit_step)
+        self.assertIn("-default-test-execution-time-allowance 120", unit_step)
+        self.assertIn("-maximum-test-execution-time-allowance 240", unit_step)
+        self.assertIn("-retry-tests-on-failure", unit_step)
+        self.assertIn("-test-iterations 2", unit_step)
+        self.assertIn("-test-repetition-relaunch-enabled YES", unit_step)
+        self.assertIn('"${heavy_skip_arguments[@]}"', unit_step)
+        self.assertIn(f"-skip-testing:{production_host_test}", unit_step)
+        for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
+            self.assertNotIn(selector, unit_step)
+
+        self.assertIn("timeout-minutes: 60", cold_step)
+        self.assertIn('"${heavy_only_arguments[@]}"', cold_step)
+        self.assertIn("-parallel-testing-enabled NO", cold_step)
+        self.assertIn("-default-test-execution-time-allowance 720", cold_step)
+        self.assertIn("-maximum-test-execution-time-allowance 720", cold_step)
+        self.assertIn("-retry-tests-on-failure", cold_step)
+        self.assertIn("-test-iterations 2", cold_step)
+        self.assertIn("-test-repetition-relaunch-enabled YES", cold_step)
+        self.assertIn("FloorpNativeWebExtensionCold.xcresult", cold_step)
+        self.assertIn("native-webextension-cold.log", cold_step)
+        self.assertIn("did not execute and pass", cold_step)
+        self.assertIn("Fatal error: No definition registered for type:", cold_step)
+        self.assertNotIn(production_host_test, cold_step)
+        for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
+            self.assertNotIn(selector, cold_step)
+
+        self.assertIn("if: always()", upload_step)
+        self.assertIn("floorp-native-webextension-cold-${{ github.run_id }}", upload_step)
+        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult", upload_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold.log", upload_step)
+        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult", diagnostics_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold.log", diagnostics_step)
+        self.assertIn(f"-only-testing:{production_host_test}", production_step)
+
+    def test_broad_unit_shell_wiring_skips_exactly_the_heavy_selectors(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        step = self._step(workflow, "Run unit tests")
+        script = self._step_script(step)
+        selector_text = "\n".join(HEAVY_NATIVE_WEBEXTENSION_TESTS) + "\n"
+        production_host_test = (
+            NATIVE_WEBEXTENSION_TEST_PREFIX
+            + "testBundledUBOLBlocksProductionHostTabsAndRendersDashboard"
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            binary = directory / "bin"
+            binary.mkdir()
+            xcodebuild = binary / "xcodebuild"
+            xcodebuild.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/unit-arguments.txt"\n'
+            )
+            xcodebuild.chmod(0o755)
+            environment = dict(
+                os.environ,
+                RUNNER_TEMP=str(directory),
+                PROJECT_PATH="project",
+                SCHEME="Fennec",
+                CONFIGURATION="Fennec_Testing",
+                DESTINATION="simulator",
+            )
+            environment[HEAVY_NATIVE_WEBEXTENSION_ENV] = selector_text
+            environment["PATH"] = f"{binary}{os.pathsep}{environment['PATH']}"
+            process = subprocess.run(
+                ["bash", "-c", script],
+                cwd=ROOT,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            arguments = (directory / "unit-arguments.txt").read_text().splitlines()
+            skip_arguments = [
+                argument for argument in arguments if argument.startswith("-skip-testing:")
+            ]
+            self.assertEqual(
+                skip_arguments,
+                [f"-skip-testing:{selector}" for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS]
+                + [f"-skip-testing:{production_host_test}"],
+            )
+            self.assertIn("-retry-tests-on-failure", arguments)
+            self.assertIn("120", arguments)
+            self.assertIn("240", arguments)
+
+    def test_heavy_native_webextension_cold_lane_shell_wiring_fails_closed(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        step = self._step(workflow, "Run heavy native WebExtension cold tests")
+        script = self._step_script(step)
+        selector_text = "\n".join(HEAVY_NATIVE_WEBEXTENSION_TESTS) + "\n"
+
+        def passed_output(selectors=HEAVY_NATIVE_WEBEXTENSION_TESTS):
+            return "".join(
+                "Test Case '-[ClientTests.FloorpNativeWebExtensionIntegrationTests "
+                f"{selector.rsplit('/', 1)[1]}]' passed (1.000 seconds).\n"
+                for selector in selectors
+            )
+
+        def run_lane(output=None, native_status="0", selectors=selector_text):
+            with tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                binary = directory / "bin"
+                binary.mkdir()
+                xcodebuild = binary / "xcodebuild"
+                xcodebuild.write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/heavy-arguments.txt"\n'
+                    'printf "%s" "$FLOORP_TEST_OUTPUT"\nexit "$FLOORP_TEST_NATIVE_STATUS"\n'
+                )
+                xcodebuild.chmod(0o755)
+                environment = dict(
+                    os.environ,
+                    RUNNER_TEMP=str(directory),
+                    PROJECT_PATH="project",
+                    SCHEME="Fennec",
+                    CONFIGURATION="Fennec_Testing",
+                    DESTINATION="simulator",
+                    FLOORP_TEST_OUTPUT=passed_output() if output is None else output,
+                    FLOORP_TEST_NATIVE_STATUS=native_status,
+                )
+                environment[HEAVY_NATIVE_WEBEXTENSION_ENV] = selectors
+                environment["PATH"] = f"{binary}{os.pathsep}{environment['PATH']}"
+                process = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=ROOT,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                arguments_path = directory / "heavy-arguments.txt"
+                arguments = (
+                    arguments_path.read_text().splitlines() if arguments_path.exists() else None
+                )
+                return process, arguments
+
+        syntax = subprocess.run(
+            ["bash", "-n", "-c", script], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        process, arguments = run_lane()
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        only_arguments = [
+            argument for argument in arguments if argument.startswith("-only-testing:")
+        ]
+        self.assertEqual(
+            only_arguments,
+            [f"-only-testing:{selector}" for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS],
+        )
+        self.assertIn("-retry-tests-on-failure", arguments)
+        self.assertIn("-default-test-execution-time-allowance", arguments)
+        self.assertIn("720", arguments)
+
+        missing = HEAVY_NATIVE_WEBEXTENSION_TESTS[1:]
+        process, _ = run_lane(output=passed_output(missing))
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("did not execute and pass", process.stdout)
+
+        process, arguments = run_lane(selectors="")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("empty", process.stdout + process.stderr)
+        self.assertIsNone(arguments)
+
+        process, _ = run_lane(
+            output=passed_output() + "Fatal error: No definition registered for type: Service\n"
+        )
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("cold-test host resolved an AppContainer dependency", process.stdout)
+
+        process, _ = run_lane(native_status="17")
+        self.assertEqual(process.returncode, 17)
+
     def test_primary_ci_centrally_rejects_unsafe_webkit_lifecycle_diagnostics(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         guard_name, guard = self._webkit_lifecycle_guard(workflow)
@@ -74,6 +457,7 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         logs = (
             '$RUNNER_TEMP/webview-observer-stability.log',
             '$RUNNER_TEMP/test.log',
+            '$RUNNER_TEMP/native-webextension-cold.log',
             '$RUNNER_TEMP/ubol-production-host.log',
             '$RUNNER_TEMP/ubol-release-acceptance.log',
         )
@@ -653,6 +1037,7 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         log_names = (
             "webview-observer-stability.log",
             "test.log",
+            "native-webextension-cold.log",
             "ubol-production-host.log",
             "ubol-release-acceptance.log",
         )
