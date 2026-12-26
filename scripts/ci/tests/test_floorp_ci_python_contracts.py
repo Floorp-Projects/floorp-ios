@@ -557,6 +557,42 @@ class FloorpCIPythonContractTests(unittest.TestCase):
                 navigation,
             )
 
+        prebrowser_setup = session.split(
+            "    private func prepareInitialExtensionPage() async throws {\n", 1
+        )[1].split("\n    private func inspectPrivateBrowsing", 1)[0]
+        configure_optimal = session.split(
+            "    private func configureOptimalMode() async throws -> Int {\n", 1
+        )[1].split("\n    private func runInstrumentedOptimalConfig", 1)[0]
+        optimal_update = session.split(
+            "    private func updateEnabledRulesetsForOptimalMode(\n", 1
+        )[1].split("\n    private func prepareInitialRulesetUpdateFixture", 1)[0]
+        prebrowser_tokens = (
+            'print("FLOORP_UBOL_RELEASE_GATE extension-page-ready")',
+            'measureOptimalStage("filtering-mode-details")',
+            "updateEnabledRulesetsForOptimalMode(",
+        )
+        prebrowser_positions = [
+            prebrowser_setup.index(token) for token in prebrowser_tokens
+        ]
+        self.assertEqual(prebrowser_positions, sorted(prebrowser_positions))
+        self.assertIn(
+            "timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)",
+            prebrowser_setup,
+        )
+        self.assertNotIn('measureOptimalStage("filtering-mode-details")', configure_optimal)
+        self.assertNotIn("updateEnabledRulesetsForOptimalMode(", configure_optimal)
+        self.assertIn("let total: UInt64 = 60_000_000_000", configure_optimal)
+        optimal_update_tokens = (
+            'measureOptimalStage("initial-ruleset-fixture")',
+            'measureOptimalStage("legacy-ruleset-update")',
+            "FloorpUBOLInitialRulesetUpdateValidator.validatedResult(",
+            'measureOptimalStage("post-legacy-readiness")',
+        )
+        optimal_update_positions = [
+            optimal_update.index(token) for token in optimal_update_tokens
+        ]
+        self.assertEqual(optimal_update_positions, sorted(optimal_update_positions))
+
         self.assertIn(
             "private static let coldExtensionPageNavigationTimeoutNanoseconds: "
             "UInt64 = 30_000_000_000",

@@ -1382,6 +1382,15 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)
         )
         print("FLOORP_UBOL_RELEASE_GATE extension-page-ready")
+        _ = try await measureOptimalStage("filtering-mode-details") {
+            try await setOptimalFilteringModeDetails(
+                timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)
+            )
+        }
+        let legacyUpdate = try await updateEnabledRulesetsForOptimalMode(
+            timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)
+        )
+        print("FLOORP_UBOL_OPTIMAL_DIAG legacy=\(legacyUpdate)")
     }
 
     private func inspectPrivateBrowsing(
@@ -1746,6 +1755,24 @@ private final class FloorpUBOLReleaseAcceptanceSession {
         )
     }
 
+    private func setOptimalFilteringModeDetails(timeoutNanoseconds: UInt64) async throws {
+        _ = try await extensionWebView.floorpCallAsyncJavaScript(
+            """
+            const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
+            await modeManager.setFilteringModeDetails({
+                none: new Set(),
+                basic: new Set(),
+                optimal: new Set([ 'all-urls' ]),
+                complete: new Set(),
+            });
+            return true;
+            """,
+            arguments: [:],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+    }
+
     private func configureOptimalMode() async throws -> Int {
         let procedural = """
         {"selector":"#floorp-procedural-cosmetic","tasks":[["has-text","Sponsored by Floorp"]]}
@@ -1763,29 +1790,6 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             }
             return total - elapsed
         }
-
-        _ = try await measureOptimalStage("filtering-mode-details") {
-            try await extensionWebView.floorpCallAsyncJavaScript(
-                """
-                const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
-                await modeManager.setFilteringModeDetails({
-                    none: new Set(),
-                    basic: new Set(),
-                    optimal: new Set([ 'all-urls' ]),
-                    complete: new Set(),
-                });
-                return true;
-                """,
-                arguments: [:],
-                contentWorld: .page,
-                timeoutNanoseconds: try remainingOptimalJavaScriptTimeout()
-            )
-        }
-
-        let legacyUpdate = try await updateEnabledRulesetsForOptimalMode(
-            timeoutNanoseconds: remainingOptimalJavaScriptTimeout()
-        )
-        print("FLOORP_UBOL_OPTIMAL_DIAG legacy=\(legacyUpdate)")
 
         do {
             _ = try await measureOptimalStage("optimal-config-and-custom-filters") {
