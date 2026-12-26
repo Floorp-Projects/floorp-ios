@@ -789,6 +789,15 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         private_browsing = session.split(
             "    private func inspectPrivateBrowsing(\n", 1
         )[1].split("\n    private func inspectActionPopup", 1)[0]
+        normal_return = private_browsing.split(
+            'print("FLOORP_UBOL_RELEASE_GATE private-complete")', 1
+        )[1]
+        normal_readiness = private_browsing.split(
+            'print("FLOORP_UBOL_RELEASE_GATE normal-readiness")', 1
+        )[1]
+        post_retry_loop = private_browsing.split(
+            "        guard let result else {\n", 1
+        )[1]
         load_and_inspect = session.split(
             "    private func loadAndInspect(\n", 1
         )[1].split("\n    private func inspectCrossHostCustomFilterIsolation", 1)[0]
@@ -916,10 +925,39 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         )
         private_positions = [private_browsing.index(token) for token in private_tokens]
         self.assertEqual(private_positions, sorted(private_positions))
-        retry_path = private_browsing.split("            } catch {\n", 1)[1]
+        retry_path = private_browsing.split("            } catch {\n", 1)[1].split(
+            "\n        }\n        guard let result else {", 1
+        )[0]
         self.assertNotIn("didOpenTab", retry_path)
         self.assertNotIn("didOpenWindow", retry_path)
         self.assertNotIn("didActivateTab", retry_path)
+        self.assertNotIn("} catch {", post_retry_loop)
+
+        normal_return_tokens = (
+            "browser.privateWebView.isHidden = true",
+            "browser.normalWebView.isHidden = false",
+            "browser.delegate.focusedWindow = browser.normalWindow",
+            "controller.didFocusWindow(browser.normalWindow)",
+            "controller.didActivateTab(browser.normalTab, previousActiveTab: nil)",
+            'print("FLOORP_UBOL_RELEASE_GATE normal-readiness")',
+            "Self.loadBackgroundContent(",
+            "Self.waitUntilBackgroundIsReady(",
+            'print("FLOORP_UBOL_RELEASE_GATE normal-readiness-complete")',
+            "return result",
+        )
+        normal_return_positions = [
+            normal_return.index(token) for token in normal_return_tokens
+        ]
+        self.assertEqual(normal_return_positions, sorted(normal_return_positions))
+        self.assertEqual(
+            normal_readiness.count(
+                "try Self.remainingReadinessTimeout(until: readinessDeadline)"
+            ),
+            2,
+        )
+        self.assertNotIn("makeReadinessDeadline", normal_readiness)
+        self.assertNotIn("loadAndInspect(", normal_readiness)
+        self.assertNotIn("private-navigation", normal_readiness)
 
         self.assertIn("static let maximumAttemptCount = 2", recovery)
         self.assertIn("attempt == 0", recovery)
@@ -1034,6 +1072,10 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         cold_document_start = session.split(
             "    private func verifyDocumentStartAfterBackgroundIdleWindow(\n", 1
         )[1].split("\n    private func verifyBackgroundWakePreservesState", 1)[0]
+        cleanup = session.split(
+            "    private func removeAcceptanceDNRRules(in webView: WKWebView? = nil) async throws {\n",
+            1,
+        )[1].split("\n    private func strictBlockStatus", 1)[0]
         report = source.split(
             "private struct FloorpUBOLReleaseAcceptanceReport: Codable {\n", 1
         )[1].split("\nprivate struct FloorpUBOLPopupAcceptance", 1)[0]
@@ -1063,6 +1105,47 @@ class FloorpCIPythonContractTests(unittest.TestCase):
             "waitUntilBackgroundIsReady(",
         ):
             self.assertNotIn(forbidden, cold_document_start)
+
+        cleanup_tokens = (
+            'print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-dynamic")',
+            "browser.declarativeNetRequest.updateDynamicRules({",
+            "browser.declarativeNetRequest.getDynamicRules()",
+            'print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-dynamic-complete")',
+            'print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-session")',
+            "browser.declarativeNetRequest.updateSessionRules({",
+            "browser.declarativeNetRequest.getSessionRules()",
+            'print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-session-complete")',
+        )
+        cleanup_positions = [cleanup.index(token) for token in cleanup_tokens]
+        self.assertEqual(cleanup_positions, sorted(cleanup_positions))
+        self.assertEqual(
+            cleanup.count("browser.declarativeNetRequest.updateDynamicRules({"),
+            1,
+        )
+        self.assertEqual(
+            cleanup.count("browser.declarativeNetRequest.updateSessionRules({"),
+            1,
+        )
+        self.assertEqual(cleanup.count("Self.makeReadinessDeadline("), 1)
+        self.assertIn("timeoutNanoseconds: 60_000_000_000", cleanup)
+        self.assertEqual(
+            cleanup.count("try Self.remainingReadinessTimeout(until: cleanupDeadline)"),
+            2,
+        )
+        self.assertIn("guard dynamicRemoved == true else", cleanup)
+        self.assertIn("guard sessionRemoved == true else", cleanup)
+        self.assertIn(
+            '"dynamic acceptance rule cleanup did not remove the rule"',
+            cleanup,
+        )
+        self.assertIn(
+            '"session acceptance rule cleanup did not remove the rule"',
+            cleanup,
+        )
+        self.assertNotIn("String(describing:", cleanup)
+        self.assertNotIn("try?", cleanup)
+        self.assertNotIn("catch", cleanup)
+        self.assertNotIn("for attempt", cleanup)
 
         load_and_inspect = session.split(
             "    private func loadAndInspect(\n", 1

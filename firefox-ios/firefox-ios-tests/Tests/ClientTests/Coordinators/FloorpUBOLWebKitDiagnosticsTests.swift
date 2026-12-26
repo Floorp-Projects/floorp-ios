@@ -1455,11 +1455,12 @@ private final class FloorpUBOLReleaseAcceptanceSession {
         )
         print("FLOORP_UBOL_RELEASE_GATE private-readiness-complete")
 
+        var result: FloorpUBOLPageAcceptance?
         for attempt in 0..<FloorpUBOLPrivateBrowsingRecovery.maximumAttemptCount {
             let privateWebView = browser.privateWebView
             do {
                 print("FLOORP_UBOL_RELEASE_GATE private-navigation attempt=\(attempt + 1)")
-                let result = try await loadAndInspect(
+                result = try await loadAndInspect(
                     pageURL,
                     in: privateWebView,
                     customCosmeticSettleTimeoutNanoseconds:
@@ -1468,12 +1469,7 @@ private final class FloorpUBOLReleaseAcceptanceSession {
                     readinessDeadline: readinessDeadline
                 )
                 print("FLOORP_UBOL_RELEASE_GATE private-complete")
-                privateWebView.isHidden = true
-                browser.normalWebView.isHidden = false
-                browser.delegate.focusedWindow = browser.normalWindow
-                controller.didFocusWindow(browser.normalWindow)
-                controller.didActivateTab(browser.normalTab, previousActiveTab: nil)
-                return result
+                break
             } catch {
                 let requiresRetention = FloorpNativeWebExtensionProcessLifetimeWebViewRegistry
                     .mustPreserve(privateWebView)
@@ -1510,7 +1506,26 @@ private final class FloorpUBOLReleaseAcceptanceSession {
                 ))
             }
         }
-        preconditionFailure("The private browsing recovery loop exhausted without returning")
+        guard let result else {
+            preconditionFailure("The private browsing recovery loop exhausted without returning")
+        }
+
+        browser.privateWebView.isHidden = true
+        browser.normalWebView.isHidden = false
+        browser.delegate.focusedWindow = browser.normalWindow
+        controller.didFocusWindow(browser.normalWindow)
+        controller.didActivateTab(browser.normalTab, previousActiveTab: nil)
+        print("FLOORP_UBOL_RELEASE_GATE normal-readiness")
+        try await Self.loadBackgroundContent(
+            in: context,
+            timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)
+        )
+        try await Self.waitUntilBackgroundIsReady(
+            in: extensionWebView,
+            timeoutNanoseconds: try Self.remainingReadinessTimeout(until: readinessDeadline)
+        )
+        print("FLOORP_UBOL_RELEASE_GATE normal-readiness-complete")
+        return result
     }
 
     private func inspectActionPopup(
@@ -2827,21 +2842,50 @@ private final class FloorpUBOLReleaseAcceptanceSession {
     }
 
     private func removeAcceptanceDNRRules(in webView: WKWebView? = nil) async throws {
-        _ = try await (webView ?? extensionWebView).floorpCallAsyncJavaScript(
+        let cleanupWebView = webView ?? extensionWebView
+        let cleanupDeadline = Self.makeReadinessDeadline(timeoutNanoseconds: 60_000_000_000)
+
+        print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-dynamic")
+        let dynamicRemoved = try await cleanupWebView.floorpCallAsyncJavaScript(
             """
+            const dynamicID = Number(dynamicRuleID);
             await browser.declarativeNetRequest.updateDynamicRules({
-                removeRuleIds: [Number(dynamicRuleID)]
+                removeRuleIds: [dynamicID]
             });
-            await browser.declarativeNetRequest.updateSessionRules({
-                removeRuleIds: [Number(sessionRuleID)]
-            });
+            const dynamicRules = await browser.declarativeNetRequest.getDynamicRules();
+            return dynamicRules.every(rule => rule.id !== dynamicID);
             """,
-            arguments: [
-                "dynamicRuleID": Self.dynamicRuleID,
-                "sessionRuleID": Self.sessionRuleID
-            ],
-            contentWorld: .page
-        )
+            arguments: ["dynamicRuleID": Self.dynamicRuleID],
+            contentWorld: .page,
+            timeoutNanoseconds: try Self.remainingReadinessTimeout(until: cleanupDeadline)
+        ) as? Bool
+        guard dynamicRemoved == true else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "dynamic acceptance rule cleanup did not remove the rule"
+            )
+        }
+        print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-dynamic-complete")
+
+        print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-session")
+        let sessionRemoved = try await cleanupWebView.floorpCallAsyncJavaScript(
+            """
+            const sessionID = Number(sessionRuleID);
+            await browser.declarativeNetRequest.updateSessionRules({
+                removeRuleIds: [sessionID]
+            });
+            const sessionRules = await browser.declarativeNetRequest.getSessionRules();
+            return sessionRules.every(rule => rule.id !== sessionID);
+            """,
+            arguments: ["sessionRuleID": Self.sessionRuleID],
+            contentWorld: .page,
+            timeoutNanoseconds: try Self.remainingReadinessTimeout(until: cleanupDeadline)
+        ) as? Bool
+        guard sessionRemoved == true else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "session acceptance rule cleanup did not remove the rule"
+            )
+        }
+        print("FLOORP_UBOL_RELEASE_GATE background-wake-remove-session-complete")
     }
 
     private func strictBlockStatus() async throws -> FloorpUBOLStrictBlockAcceptance {
