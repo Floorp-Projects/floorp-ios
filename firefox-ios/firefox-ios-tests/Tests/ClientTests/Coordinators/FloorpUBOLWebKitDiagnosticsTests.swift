@@ -918,15 +918,32 @@ private enum FloorpUBOLOptimalConfigInstrumentationJavaScript {
         ].joined(separator: "\n")
     }
 
+    static func desiredRulesetConfigSaveScript() -> String {
+        [
+            progressPrelude,
+            storageKeyHelper,
+            storageCompletionHelper,
+            storageInvocationHelper,
+            storageMethodWrapper,
+            storageAreaInstrumentation,
+            desiredRulesetConfigSaveSteps,
+        ].joined(separator: "\n")
+    }
+
     private static let progressPrelude = """
     const stageStartedAt = performance.now();
     const progress = { events: [] };
-    const storageOperationSequence = { value: 0 };
+    const storageOperationSequence = globalThis.__floorpOptimalStorageOperationSequence || { value: 0 };
     globalThis.__floorpOptimalConfigProgress = progress;
+    globalThis.__floorpOptimalConfigStageStartedAt = stageStartedAt;
+    globalThis.__floorpOptimalStorageOperationSequence = storageOperationSequence;
     const mark = (name, details = {}) => {
-        progress.events.push(Object.assign({
+        const currentProgress = globalThis.__floorpOptimalConfigProgress || progress;
+        const currentStageStartedAt =
+            globalThis.__floorpOptimalConfigStageStartedAt || stageStartedAt;
+        currentProgress.events.push(Object.assign({
             name,
-            elapsedMilliseconds: Math.round(performance.now() - stageStartedAt),
+            elapsedMilliseconds: Math.round(performance.now() - currentStageStartedAt),
         }, details));
     };
     const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -1032,13 +1049,16 @@ private enum FloorpUBOLOptimalConfigInstrumentationJavaScript {
     };
     """
 
-    private static let measuredSteps = """
+    private static let desiredRulesetConfigSaveSteps = """
     mark('stage-start');
     mark('import-config-start');
     const config = await import(browser.runtime.getURL('js/config.js'));
     mark('import-config-complete');
     instrumentStorageArea('local');
     instrumentStorageArea('session');
+    mark('load-ruleset-config-start');
+    await config.loadRulesetConfig();
+    mark('load-ruleset-config-complete');
     mark('ruleset-config-assign-start');
     config.rulesetConfig.enabledRulesets = requestedRulesets;
     config.rulesetConfig.strictBlockMode = false;
@@ -1046,6 +1066,25 @@ private enum FloorpUBOLOptimalConfigInstrumentationJavaScript {
     mark('save-ruleset-config-start');
     await config.saveRulesetConfig();
     mark('save-ruleset-config-complete');
+    mark('readback-ruleset-config-start');
+    const storedConfig = await browser.storage.local.get('rulesetConfig');
+    const persistedRulesets = storedConfig?.rulesetConfig?.config?.enabledRulesets;
+    const expectedPersistedRulesets = requestedRulesets.slice().sort();
+    const actualPersistedRulesets = Array.isArray(persistedRulesets)
+        ? persistedRulesets.slice().sort()
+        : [];
+    if ( JSON.stringify(actualPersistedRulesets) !== JSON.stringify(expectedPersistedRulesets) ) {
+        throw new Error('Persisted ruleset config mismatch');
+    }
+    mark('readback-ruleset-config-complete');
+    mark('stage-complete');
+    return true;
+    """
+
+    private static let measuredSteps = """
+    mark('stage-start');
+    instrumentStorageArea('local');
+    instrumentStorageArea('session');
     mark('set-developer-mode-message-start');
     let developerModeSettled = false;
     const developerModePromise = browser.runtime.sendMessage({
@@ -1857,6 +1896,9 @@ private final class FloorpUBOLReleaseAcceptanceSession {
     }
 
     private func printOptimalConfigProgress(context: String) async {
+        guard !FloorpNativeWebExtensionProcessLifetimeWebViewRegistry.mustPreserve(extensionWebView) else {
+            return
+        }
         do {
             let raw = try await extensionWebView.floorpCallAsyncJavaScript(
                 "return JSON.stringify(globalThis.__floorpOptimalConfigProgress || { events: [] });",
@@ -1909,13 +1951,63 @@ private final class FloorpUBOLReleaseAcceptanceSession {
             expectedRulesets: Self.defaultRulesets,
             requiredRemovedRuleset: Self.initialUpdateProofRemovedRuleset
         )
+        _ = try await measureOptimalStage("desired-ruleset-config-save") {
+            try await saveDesiredRulesetConfigForOptimalMode(
+                timeoutNanoseconds: remainingTimeout()
+            )
+        }
         _ = try await measureOptimalStage("post-legacy-readiness") {
             try await Self.waitUntilBackgroundIsReady(
                 in: extensionWebView,
                 timeoutNanoseconds: remainingTimeout()
             )
         }
+        _ = try await measureOptimalStage("post-legacy-native-ruleset-verification") {
+            try await verifyEnabledRulesetsForOptimalModeAfterReadiness(
+                timeoutNanoseconds: remainingTimeout()
+            )
+        }
         return json
+    }
+
+    private func saveDesiredRulesetConfigForOptimalMode(
+        timeoutNanoseconds: UInt64
+    ) async throws {
+        let result = try await extensionWebView.floorpCallAsyncJavaScript(
+            FloorpUBOLOptimalConfigInstrumentationJavaScript.desiredRulesetConfigSaveScript(),
+            arguments: ["requestedRulesets": Self.defaultRulesets],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        guard result as? Bool == true else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "desired ruleset config save did not return true"
+            )
+        }
+    }
+
+    private func verifyEnabledRulesetsForOptimalModeAfterReadiness(
+        timeoutNanoseconds: UInt64
+    ) async throws {
+        let result = try await extensionWebView.floorpCallAsyncJavaScript(
+            """
+            const after = await browser.declarativeNetRequest.getEnabledRulesets();
+            const expected = requestedRulesets.slice().sort();
+            const actual = after.slice().sort();
+            if ( JSON.stringify(actual) !== JSON.stringify(expected) ) {
+                throw new Error('Post-readiness enabled ruleset mismatch');
+            }
+            return true;
+            """,
+            arguments: ["requestedRulesets": Self.defaultRulesets],
+            contentWorld: .page,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        guard result as? Bool == true else {
+            throw FloorpUBOLDNRDiagnosticError.invalidJavaScriptResult(
+                "post-readiness ruleset verification did not return true"
+            )
+        }
     }
 
     private func prepareInitialRulesetUpdateFixture(

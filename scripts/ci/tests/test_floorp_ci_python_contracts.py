@@ -586,12 +586,97 @@ class FloorpCIPythonContractTests(unittest.TestCase):
             'measureOptimalStage("initial-ruleset-fixture")',
             'measureOptimalStage("legacy-ruleset-update")',
             "FloorpUBOLInitialRulesetUpdateValidator.validatedResult(",
+            'measureOptimalStage("desired-ruleset-config-save")',
             'measureOptimalStage("post-legacy-readiness")',
+            'measureOptimalStage("post-legacy-native-ruleset-verification")',
         )
         optimal_update_positions = [
             optimal_update.index(token) for token in optimal_update_tokens
         ]
         self.assertEqual(optimal_update_positions, sorted(optimal_update_positions))
+        desired_save_stage = optimal_update.split(
+            'measureOptimalStage("desired-ruleset-config-save")', 1
+        )[1].split('measureOptimalStage("post-legacy-readiness")', 1)[0]
+        self.assertIn("timeoutNanoseconds: remainingTimeout()", desired_save_stage)
+
+        print_progress = session.split(
+            "    private func printOptimalConfigProgress(context: String) async {\n", 1
+        )[1].split("\n    private func measureOptimalStage", 1)[0]
+        print_progress_tokens = (
+            "guard !FloorpNativeWebExtensionProcessLifetimeWebViewRegistry"
+            ".mustPreserve(extensionWebView) else {",
+            "extensionWebView.floorpCallAsyncJavaScript(",
+        )
+        print_progress_positions = [
+            print_progress.index(token) for token in print_progress_tokens
+        ]
+        self.assertEqual(print_progress_positions, sorted(print_progress_positions))
+
+        desired_save = session.split(
+            "    private func saveDesiredRulesetConfigForOptimalMode(\n", 1
+        )[1].split(
+            "\n    private func verifyEnabledRulesetsForOptimalModeAfterReadiness", 1
+        )[0]
+        self.assertIn(
+            "let result = try await extensionWebView.floorpCallAsyncJavaScript(",
+            desired_save,
+        )
+        self.assertIn("guard result as? Bool == true else", desired_save)
+        self.assertIn(
+            '"desired ruleset config save did not return true"',
+            desired_save,
+        )
+        self.assertNotIn("catch", desired_save)
+        self.assertNotIn("printOptimalConfigProgress", desired_save)
+        self.assertNotIn("String(describing: result)", desired_save)
+
+        instrumentation = source.split(
+            "private enum FloorpUBOLOptimalConfigInstrumentationJavaScript {\n", 1
+        )[1].split("\n@MainActor\nprivate final class FloorpUBOLReleaseAcceptanceSession", 1)[0]
+        desired_save_steps = instrumentation.split(
+            'private static let desiredRulesetConfigSaveSteps = """\n', 1
+        )[1].split('\n    """', 1)[0]
+        measured_steps = instrumentation.split(
+            'private static let measuredSteps = """\n', 1
+        )[1].split('\n    """', 1)[0]
+        self.assertEqual(source.count("await config.saveRulesetConfig()"), 1)
+        self.assertEqual(
+            source.count("config.rulesetConfig.enabledRulesets = requestedRulesets;"),
+            1,
+        )
+        self.assertIn("await config.saveRulesetConfig()", desired_save_steps)
+        self.assertIn("config.rulesetConfig.strictBlockMode = false;", desired_save_steps)
+        desired_save_step_tokens = (
+            "await config.loadRulesetConfig()",
+            "config.rulesetConfig.enabledRulesets = requestedRulesets;",
+            "await config.saveRulesetConfig()",
+            "browser.storage.local.get('rulesetConfig')",
+        )
+        desired_save_step_positions = [
+            desired_save_steps.index(token) for token in desired_save_step_tokens
+        ]
+        self.assertEqual(desired_save_step_positions, sorted(desired_save_step_positions))
+        self.assertNotIn("saveRulesetConfig", measured_steps)
+        self.assertNotIn("enabledRulesets = requestedRulesets", measured_steps)
+        self.assertNotIn("${actualPersistedRulesets}", desired_save_steps)
+        self.assertNotIn("${expectedPersistedRulesets}", desired_save_steps)
+
+        post_readiness_verification = session.split(
+            "    private func verifyEnabledRulesetsForOptimalModeAfterReadiness(\n", 1
+        )[1].split("\n    private func prepareInitialRulesetUpdateFixture", 1)[0]
+        self.assertIn(
+            "browser.declarativeNetRequest.getEnabledRulesets()",
+            post_readiness_verification,
+        )
+        self.assertNotIn("updateEnabledRulesets", post_readiness_verification)
+        self.assertIn("guard result as? Bool == true else", post_readiness_verification)
+        self.assertIn(
+            '"post-readiness ruleset verification did not return true"',
+            post_readiness_verification,
+        )
+        self.assertNotIn("${actual}", post_readiness_verification)
+        self.assertNotIn("${expected}", post_readiness_verification)
+        self.assertNotIn("String(describing: result)", post_readiness_verification)
 
         self.assertIn(
             "private static let coldExtensionPageNavigationTimeoutNanoseconds: "
