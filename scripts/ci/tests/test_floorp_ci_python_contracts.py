@@ -28,6 +28,7 @@ HEAVY_NATIVE_WEBEXTENSION_TESTS = tuple(
         "testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringLaterCandidate",
         "testNavigationReadinessRetriesWhenUBOLOptionsInvalidateDuringUBlockProbe",
         "testUBOLNavigationReadinessCachesOnlySuccessfulRealmProbes",
+        "testUBOLReadinessRetriesTransientWebKitProbeFailuresWithFreshAttempts",
         "testUBOLReadinessRetriesUntilConcurrentTopologyChangesSettle",
         "testUBOLReenableWaitsForColdLaunchAfterDisable",
     )

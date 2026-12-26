@@ -2481,6 +2481,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 #endif
     }
 
+    // swiftlint:disable:next function_body_length
     func testUBOLReadinessRetriesTransientWebKitProbeFailuresWithFreshAttempts() async throws {
 #if DEBUG || TESTING
         let profileFixture = try makeIsolatedHostProfile(prefix: "ubol_readiness_probe_retry")
@@ -2548,35 +2549,70 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             )
         )
         var injectedFailureCount = 0
-        var successfulResponseCount = 0
-        host.backgroundReadinessTransientFailureHookForTesting = { hookIdentifier, _ in
-            guard hookIdentifier == identifier, injectedFailureCount < 2 else { return nil }
+        var readinessAttempts = [Int]()
+        var deferredReleaseAttempts = [Int]()
+        var responseHookAttempts = [Int]()
+        var realReadinessProbeAttempts = [Int]()
+        var createdSurfaces = [Int: WKWebView]()
+        host.backgroundReadinessSurfaceCreatedHookForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return }
+            XCTAssertNil(createdSurfaces[attempt])
+            createdSurfaces[attempt] = webView
+        }
+        host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return }
+            XCTAssertTrue(webView === createdSurfaces[attempt])
+            XCTAssertTrue(
+                FloorpNativeWebExtensionDeferredWebViewRelease.isRetainedForTesting(webView)
+            )
+            XCTAssertFalse(
+                FloorpNativeWebExtensionProcessLifetimeWebViewRegistry
+                    .isPermanentlyRetained(webView)
+            )
+            deferredReleaseAttempts.append(attempt)
+        }
+        host.backgroundReadinessTransientFailureHookForTesting = { hookIdentifier, attempt in
+            guard hookIdentifier == identifier else { return nil }
+            readinessAttempts.append(attempt)
+            guard injectedFailureCount < 2 else { return nil }
             injectedFailureCount += 1
             return injectedFailureCount == 1
                 ? gesturesDeinitTransition
                 : FloorpNativeWebExtensionError.hostUnavailable
         }
-        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, attempt in
             guard hookIdentifier == identifier else { return nil }
-            successfulResponseCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
+            responseHookAttempts.append(attempt)
+            return nil
+        }
+        host.backgroundReadinessJavaScriptOverrideForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return nil }
+            XCTAssertTrue(webView === createdSurfaces[attempt])
+            realReadinessProbeAttempts.append(attempt)
+            return nil
         }
         defer {
+            host.backgroundReadinessSurfaceCreatedHookForTesting = nil
+            host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = nil
             host.backgroundReadinessTransientFailureHookForTesting = nil
             host.backgroundReadinessResponseHookForTesting = nil
+            host.backgroundReadinessJavaScriptOverrideForTesting = nil
         }
 
         try await host.installBundledExtension(identifier: identifier)
 
         XCTAssertEqual(injectedFailureCount, 2)
-        XCTAssertEqual(successfulResponseCount, 1)
+        XCTAssertEqual(readinessAttempts, [1, 2, 3])
+        XCTAssertEqual(createdSurfaces.keys.sorted(), [1, 2, 3])
+        XCTAssertEqual(Set(createdSurfaces.values.map { ObjectIdentifier($0) }).count, 3)
+        XCTAssertEqual(deferredReleaseAttempts, [1, 2, 3])
+        XCTAssertEqual(responseHookAttempts, [3])
+        XCTAssertEqual(realReadinessProbeAttempts, [3])
+        host.backgroundReadinessSurfaceCreatedHookForTesting = nil
+        host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = nil
         host.backgroundReadinessTransientFailureHookForTesting = nil
         host.backgroundReadinessResponseHookForTesting = nil
-        // Complete a real probe after the deterministic retry assertion so the
-        // test cannot leave an incompletely initialized background behind.
+        host.backgroundReadinessJavaScriptOverrideForTesting = nil
         try await host.setPrivateAccess(true, identifier: identifier)
         let context = try XCTUnwrap(host.installedContext(identifier: identifier))
         XCTAssertTrue(context.hasAccessToPrivateData)
@@ -2942,28 +2978,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         let host = try FloorpNativeWebExtensionHost.install(for: profile)
         defer { FloorpNativeWebExtensionHost.remove(for: profile.localName()) }
         let identifier = FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
-        var installationProbeCompleted = false
-        var shouldFail = true
-        var responseCount = 0
-        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
-            guard hookIdentifier == identifier else { return nil }
-            responseCount += 1
-            if !installationProbeCompleted {
-                return [
-                    "ready": true,
-                    "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-                ]
-            }
-            return [
-                "ready": !shouldFail,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion,
-                "error": shouldFail ? "injected realm readiness failure" : ""
-            ]
-        }
-        defer { host.backgroundReadinessResponseHookForTesting = nil }
         try await host.installBundledExtension(identifier: identifier)
-        installationProbeCompleted = true
-        responseCount = 0
         let context = try XCTUnwrap(host.installedContext(identifier: identifier))
         let manager = FloorpUBOLRoutingTabManager(
             profile: profile,
@@ -2983,6 +2998,19 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         host.register(tabManager: manager)
         defer { host.unregister(windowUUID: manager.windowUUID) }
         host.focus(windowUUID: manager.windowUUID, isPrivate: false)
+
+        var shouldFail = true
+        var responseCount = 0
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+            guard hookIdentifier == identifier else { return nil }
+            responseCount += 1
+            return [
+                "ready": !shouldFail,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion,
+                "error": shouldFail ? "injected realm readiness failure" : ""
+            ]
+        }
+        defer { host.backgroundReadinessResponseHookForTesting = nil }
 
         XCTAssertTrue(host.needsBackgroundReadiness(beforeNavigating: tab, to: url))
         let failedAction = MockNavigationAction(url: url, type: .linkActivated)

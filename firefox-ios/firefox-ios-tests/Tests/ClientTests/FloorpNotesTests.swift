@@ -6129,16 +6129,22 @@ final class FloorpOverlayDrawerPresentationTests: XCTestCase {
             themeManager: MockThemeManager(),
             notificationCenter: MockNotificationCenter()
         )
-        let parent = UIViewController()
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        window.rootViewController = parent
-        window.makeKeyAndVisible()
+        let parent = FloorpViewDidAppearObservingViewController()
+        let parentDidAppear = expectation(description: "Parent view appeared")
+        parent.onViewDidAppear = { parentDidAppear.fulfill() }
         let animationsWereEnabled = UIView.areAnimationsEnabled
         UIView.setAnimationsEnabled(false)
         defer {
             UIView.setAnimationsEnabled(animationsWereEnabled)
-            window.isHidden = true
         }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = parent
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        await fulfillment(of: [parentDidAppear], timeout: 1)
 
         var dismissalCount = 0
         let presented = expectation(description: "Drawer presentation completed")
@@ -6366,6 +6372,17 @@ private final class FloorpNotesSyncStatusTestBox: @unchecked Sendable {
 
     init(_ value: FloorpNotesSyncUIStatus) {
         self.value = value
+    }
+}
+
+private final class FloorpViewDidAppearObservingViewController: UIViewController {
+    var onViewDidAppear: (() -> Void)?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        let callback = onViewDidAppear
+        onViewDidAppear = nil
+        callback?()
     }
 }
 
