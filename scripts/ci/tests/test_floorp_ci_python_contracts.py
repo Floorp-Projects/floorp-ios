@@ -286,27 +286,47 @@ class FloorpCIPythonContractTests(unittest.TestCase):
             self.assertNotIn(selector, unit_step)
 
         self.assertIn("timeout-minutes: 60", cold_step)
-        self.assertIn('"${heavy_only_arguments[@]}"', cold_step)
+        self.assertEqual(cold_step.count("-only-testing:"), 1)
+        self.assertIn('-only-testing:"$heavy_test"', cold_step)
         self.assertIn("-parallel-testing-enabled NO", cold_step)
         self.assertIn("-default-test-execution-time-allowance 720", cold_step)
         self.assertIn("-maximum-test-execution-time-allowance 720", cold_step)
-        self.assertIn("-retry-tests-on-failure", cold_step)
-        self.assertIn("-test-iterations 2", cold_step)
-        self.assertIn("-test-repetition-relaunch-enabled YES", cold_step)
-        self.assertIn("FloorpNativeWebExtensionCold.xcresult", cold_step)
-        self.assertIn("native-webextension-cold.log", cold_step)
-        self.assertIn("did not execute and pass", cold_step)
+        self.assertNotIn("-retry-tests-on-failure", cold_step)
+        self.assertNotIn("-test-iterations 2", cold_step)
+        self.assertNotIn("-test-repetition-relaunch-enabled YES", cold_step)
+        self.assertIn(
+            "FloorpNativeWebExtensionCold-${test_method}-attempt-${attempt}.xcresult",
+            cold_step,
+        )
+        self.assertIn(
+            "native-webextension-cold-${test_method}-attempt-${attempt}.log", cold_step
+        )
+        self.assertIn(
+            "native-webextension-cold-${test_method}-attempt-${attempt}-tests.json",
+            cold_step,
+        )
+        self.assertIn("check-xctest-single-result.py", cold_step)
+        self.assertIn('--test "${heavy_test}()"', cold_step)
+        self.assertIn('retry_selectors+=("$heavy_test")', cold_step)
+        self.assertIn('run_heavy_attempt "$retry_test" "2"', cold_step)
+        self.assertIn("failed both its initial attempt and isolated retry", cold_step)
+        self.assertIn('exit "$first_unrecovered_xcodebuild_status"', cold_step)
         self.assertIn("Fatal error: No definition registered for type:", cold_step)
+        self.assertNotIn('"${heavy_only_arguments[@]}"', cold_step)
+        self.assertNotIn("FloorpNativeWebExtensionCold.xcresult", cold_step)
+        self.assertNotIn("native-webextension-cold.log", cold_step)
         self.assertNotIn(production_host_test, cold_step)
         for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
             self.assertNotIn(selector, cold_step)
 
         self.assertIn("if: always()", upload_step)
         self.assertIn("floorp-native-webextension-cold-${{ github.run_id }}", upload_step)
-        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult", upload_step)
-        self.assertIn("${{ runner.temp }}/native-webextension-cold.log", upload_step)
-        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold.xcresult", diagnostics_step)
-        self.assertIn("${{ runner.temp }}/native-webextension-cold.log", diagnostics_step)
+        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", upload_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold-*.log", upload_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold-*-tests.json", upload_step)
+        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", diagnostics_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold-*.log", diagnostics_step)
+        self.assertIn("${{ runner.temp }}/native-webextension-cold-*-tests.json", diagnostics_step)
         self.assertIn(f"-only-testing:{production_host_test}", production_step)
 
     def test_broad_unit_shell_wiring_skips_exactly_the_heavy_selectors(self):
@@ -367,24 +387,140 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         script = self._step_script(step)
         selector_text = "\n".join(HEAVY_NATIVE_WEBEXTENSION_TESTS) + "\n"
 
-        def passed_output(selectors=HEAVY_NATIVE_WEBEXTENSION_TESTS):
-            return "".join(
-                "Test Case '-[ClientTests.FloorpNativeWebExtensionIntegrationTests "
-                f"{selector.rsplit('/', 1)[1]}]' passed (1.000 seconds).\n"
-                for selector in selectors
+        def write_fake_xcodebuild(path):
+            path.write_text(
+                """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+arguments = sys.argv[1:]
+selector = next(
+    (argument.split(':', 1)[1] for argument in arguments if argument.startswith('-only-testing:')),
+    '',
+)
+result_path = ''
+if '-resultBundlePath' in arguments:
+    result_path = arguments[arguments.index('-resultBundlePath') + 1]
+method = ''
+attempt = ''
+name = os.path.basename(result_path)
+prefix = 'FloorpNativeWebExtensionCold-'
+suffix = '.xcresult'
+if name.startswith(prefix) and name.endswith(suffix):
+    stem = name[len(prefix):-len(suffix)]
+    method, separator, attempt = stem.rpartition('-attempt-')
+    if separator != '-attempt-' or attempt not in {'1', '2'}:
+        method = ''
+        attempt = ''
+record_path = os.path.join(os.environ['RUNNER_TEMP'], 'heavy-invocations.jsonl')
+with open(record_path, 'a', encoding='utf-8') as record:
+    record.write(json.dumps({
+        'arguments': arguments,
+        'selector': selector,
+        'resultPath': result_path,
+        'method': method,
+        'attempt': attempt,
+    }) + '\\n')
+if os.environ.get('FLOORP_XCODEBUILD_MODE') != 'missing-result' and result_path:
+    os.makedirs(result_path, exist_ok=True)
+output = os.environ.get('FLOORP_TEST_OUTPUT', '')
+if output:
+    print(output, end='')
+statuses = json.loads(os.environ.get('FLOORP_XCODEBUILD_STATUSES', '{}'))
+status = int(statuses.get(f'{method}:{attempt}', statuses.get('*', 0)))
+sys.exit(status)
+"""
             )
 
-        def run_lane(output=None, native_status="0", selectors=selector_text):
+        def write_fake_xcrun(path):
+            path.write_text(
+                """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+arguments = sys.argv[1:]
+result_path = arguments[arguments.index('--path') + 1]
+name = os.path.basename(result_path)
+prefix = 'FloorpNativeWebExtensionCold-'
+suffix = '.xcresult'
+stem = name[len(prefix):-len(suffix)]
+method, _, attempt = stem.rpartition('-attempt-')
+results = json.loads(os.environ.get('FLOORP_XCRUN_RESULTS', '{}'))
+mode = results.get(f'{method}:{attempt}', results.get('*', 'passed'))
+if mode == 'export-fail':
+    sys.exit(4)
+if mode == 'malformed':
+    print('{broken')
+    sys.exit(0)
+identifier = 'FloorpNativeWebExtensionIntegrationTests/' + method + '()'
+if mode == 'wrong':
+    identifier = 'FloorpNativeWebExtensionIntegrationTests/testWrongEvidence()'
+result = {
+    'passed': 'Passed',
+    'failed': 'Failed',
+    'skipped': 'Skipped',
+    'repeated': 'Passed',
+}.get(mode, 'Passed')
+case = {
+    'nodeType': 'Test Case',
+    'nodeIdentifier': identifier,
+    'result': result,
+}
+if mode == 'repeated':
+    case['children'] = [
+        {
+            'nodeType': 'Repetition',
+            'name': 'First Run',
+            'nodeIdentifier': '1',
+            'result': 'Passed',
+        },
+        {
+            'nodeType': 'Repetition',
+            'name': 'Retry 1',
+            'nodeIdentifier': '2',
+            'result': 'Passed',
+        },
+    ]
+cases = [] if mode == 'missing' else [case]
+report = {'testNodes': [{
+    'nodeType': 'Test Plan',
+    'children': [{
+        'nodeType': 'Unit test bundle',
+        'name': 'ClientTests',
+        'children': [{'nodeType': 'Test Suite', 'children': cases}],
+    }],
+}]}
+print(json.dumps(report))
+"""
+            )
+
+        def run_lane(
+            xcodebuild_statuses=None,
+            xcresult_results=None,
+            output="",
+            selectors=selector_text,
+            xcodebuild_mode="pass",
+            broken_tee=False,
+        ):
             with tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 binary = directory / "bin"
                 binary.mkdir()
                 xcodebuild = binary / "xcodebuild"
-                xcodebuild.write_text(
-                    '#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/heavy-arguments.txt"\n'
-                    'printf "%s" "$FLOORP_TEST_OUTPUT"\nexit "$FLOORP_TEST_NATIVE_STATUS"\n'
-                )
+                write_fake_xcodebuild(xcodebuild)
                 xcodebuild.chmod(0o755)
+                xcrun = binary / "xcrun"
+                write_fake_xcrun(xcrun)
+                xcrun.chmod(0o755)
+                if broken_tee:
+                    tee = binary / "tee"
+                    if broken_tee == "silent":
+                        tee.write_text("#!/bin/sh\ncat >/dev/null\n")
+                    else:
+                        tee.write_text("#!/bin/sh\nexit 3\n")
+                    tee.chmod(0o755)
                 environment = dict(
                     os.environ,
                     RUNNER_TEMP=str(directory),
@@ -392,8 +528,10 @@ class FloorpCIPythonContractTests(unittest.TestCase):
                     SCHEME="Fennec",
                     CONFIGURATION="Fennec_Testing",
                     DESTINATION="simulator",
-                    FLOORP_TEST_OUTPUT=passed_output() if output is None else output,
-                    FLOORP_TEST_NATIVE_STATUS=native_status,
+                    FLOORP_TEST_OUTPUT=output,
+                    FLOORP_XCODEBUILD_STATUSES=json.dumps(xcodebuild_statuses or {}),
+                    FLOORP_XCRUN_RESULTS=json.dumps(xcresult_results or {}),
+                    FLOORP_XCODEBUILD_MODE=xcodebuild_mode,
                 )
                 environment[HEAVY_NATIVE_WEBEXTENSION_ENV] = selectors
                 environment["PATH"] = f"{binary}{os.pathsep}{environment['PATH']}"
@@ -405,48 +543,172 @@ class FloorpCIPythonContractTests(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                arguments_path = directory / "heavy-arguments.txt"
-                arguments = (
-                    arguments_path.read_text().splitlines() if arguments_path.exists() else None
-                )
-                return process, arguments
+                record_path = directory / "heavy-invocations.jsonl"
+                invocations = []
+                if record_path.exists():
+                    invocations = [
+                        json.loads(line)
+                        for line in record_path.read_text().splitlines()
+                        if line.strip()
+                    ]
+                artifacts = sorted(path.name for path in directory.iterdir())
+                return process, invocations, artifacts
 
         syntax = subprocess.run(
             ["bash", "-n", "-c", script], capture_output=True, text=True, check=False
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
-        process, arguments = run_lane()
+        process, invocations, artifacts = run_lane()
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
-        only_arguments = [
-            argument for argument in arguments if argument.startswith("-only-testing:")
-        ]
         self.assertEqual(
-            only_arguments,
-            [f"-only-testing:{selector}" for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS],
+            [invocation["selector"] for invocation in invocations],
+            list(HEAVY_NATIVE_WEBEXTENSION_TESTS),
         )
-        self.assertIn("-retry-tests-on-failure", arguments)
-        self.assertIn("-default-test-execution-time-allowance", arguments)
-        self.assertIn("720", arguments)
+        self.assertEqual(
+            [invocation["attempt"] for invocation in invocations],
+            ["1"] * len(HEAVY_NATIVE_WEBEXTENSION_TESTS),
+        )
+        result_paths = []
+        for invocation, selector in zip(invocations, HEAVY_NATIVE_WEBEXTENSION_TESTS):
+            arguments = invocation["arguments"]
+            only_arguments = [
+                argument for argument in arguments if argument.startswith("-only-testing:")
+            ]
+            self.assertEqual(only_arguments, [f"-only-testing:{selector}"])
+            self.assertNotIn("-retry-tests-on-failure", arguments)
+            self.assertNotIn("-test-iterations", arguments)
+            self.assertNotIn("-test-repetition-relaunch-enabled", arguments)
+            self.assertIn("720", arguments)
+            result_paths.append(invocation["resultPath"])
+        self.assertEqual(len(result_paths), len(set(result_paths)))
+        for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
+            method = selector.rsplit("/", 1)[1]
+            self.assertIn(f"FloorpNativeWebExtensionCold-{method}-attempt-1.xcresult", artifacts)
+            self.assertIn(f"native-webextension-cold-{method}-attempt-1.log", artifacts)
+            self.assertIn(f"native-webextension-cold-{method}-attempt-1-tests.json", artifacts)
+            self.assertNotIn(f"FloorpNativeWebExtensionCold-{method}-attempt-2.xcresult", artifacts)
 
-        missing = HEAVY_NATIVE_WEBEXTENSION_TESTS[1:]
-        process, _ = run_lane(output=passed_output(missing))
-        self.assertNotEqual(process.returncode, 0)
-        self.assertIn("did not execute and pass", process.stdout)
+        first_selector = HEAVY_NATIVE_WEBEXTENSION_TESTS[0]
+        first_method = first_selector.rsplit("/", 1)[1]
+        first_key = f"{first_method}:1"
+        retry_key = f"{first_method}:2"
 
-        process, arguments = run_lane(selectors="")
+        process, invocations, artifacts = run_lane(
+            xcodebuild_statuses={first_key: 65},
+            xcresult_results={first_key: "failed"},
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS) + 1)
+        self.assertEqual(
+            [invocation["selector"] for invocation in invocations[:len(HEAVY_NATIVE_WEBEXTENSION_TESTS)]],
+            list(HEAVY_NATIVE_WEBEXTENSION_TESTS),
+        )
+        self.assertEqual(
+            [invocation["attempt"] for invocation in invocations[:len(HEAVY_NATIVE_WEBEXTENSION_TESTS)]],
+            ["1"] * len(HEAVY_NATIVE_WEBEXTENSION_TESTS),
+        )
+        retry_invocations = invocations[len(HEAVY_NATIVE_WEBEXTENSION_TESTS):]
+        self.assertEqual(len(retry_invocations), 1)
+        self.assertEqual(retry_invocations[0]["selector"], first_selector)
+        self.assertEqual(retry_invocations[0]["attempt"], "2")
+        self.assertIn(f"native-webextension-cold-{first_method}-attempt-1.log", artifacts)
+        self.assertIn(f"native-webextension-cold-{first_method}-attempt-2.log", artifacts)
+
+        process, invocations, _ = run_lane(
+            xcodebuild_statuses={first_key: 65, retry_key: 65},
+            xcresult_results={first_key: "failed", retry_key: "failed"},
+        )
+        self.assertEqual(process.returncode, 65, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS) + 1)
+        self.assertIn("failed both its initial attempt and isolated retry", process.stdout)
+
+        process, invocations, _ = run_lane(xcresult_results={first_key: "failed"})
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("not consistent single-attempt evidence", process.stdout)
+
+        process, invocations, _ = run_lane(
+            xcodebuild_statuses={first_key: 65},
+            xcresult_results={first_key: "failed", retry_key: "repeated"},
+        )
+        self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS) + 1)
+        self.assertIn("ambiguous repeated-attempt evidence", process.stderr)
+
+        process, invocations, _ = run_lane(
+            xcodebuild_statuses={first_key: 65, retry_key: 70},
+            xcresult_results={first_key: "failed"},
+        )
+        self.assertEqual(process.returncode, 70, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS) + 1)
+        self.assertIn("not consistent single-attempt evidence", process.stdout)
+
+        for nonzero_status in (65, 70):
+            with self.subTest(passed_evidence_status=nonzero_status):
+                process, invocations, _ = run_lane(
+                    xcodebuild_statuses={first_key: nonzero_status}
+                )
+                self.assertEqual(
+                    process.returncode,
+                    nonzero_status,
+                    process.stdout + process.stderr,
+                )
+                self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+                self.assertIn("not consistent single-attempt evidence", process.stdout)
+
+        evidence_cases = (
+            ("missing", "missing test case"),
+            ("skipped", "no single Passed or Failed result"),
+            ("wrong", "unexpected test cases"),
+            ("repeated", "ambiguous repeated-attempt evidence"),
+            ("malformed", "Invalid single-attempt XCTest result"),
+        )
+        for mode, message in evidence_cases:
+            with self.subTest(mode=mode):
+                process, invocations, _ = run_lane(xcresult_results={first_key: mode})
+                self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+                self.assertIn(message, process.stderr)
+
+        process, invocations, _ = run_lane(selectors="")
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("empty", process.stdout + process.stderr)
-        self.assertIsNone(arguments)
+        self.assertEqual(invocations, [])
 
-        process, _ = run_lane(
-            output=passed_output() + "Fatal error: No definition registered for type: Service\n"
+        process, invocations, _ = run_lane(
+            output="Fatal error: No definition registered for type: Service\n"
         )
         self.assertNotEqual(process.returncode, 0)
-        self.assertIn("cold-test host resolved an AppContainer dependency", process.stdout)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("host resolved an AppContainer dependency", process.stdout)
 
-        process, _ = run_lane(native_status="17")
-        self.assertEqual(process.returncode, 17)
+        process, invocations, _ = run_lane(xcodebuild_mode="missing-result")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("did not produce a result bundle", process.stdout)
+
+        process, invocations, _ = run_lane(
+            xcodebuild_mode="missing-result", xcodebuild_statuses={"*": 65}
+        )
+        self.assertEqual(process.returncode, 65, process.stdout + process.stderr)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("did not produce a result bundle", process.stdout)
+
+        process, invocations, _ = run_lane(xcresult_results={"*": "export-fail"})
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("could not be exported", process.stdout)
+
+        process, invocations, _ = run_lane(broken_tee=True)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("log capture exited", process.stdout)
+
+        process, invocations, _ = run_lane(broken_tee="silent")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
+        self.assertIn("did not produce a log", process.stdout)
 
     def test_primary_ci_centrally_rejects_unsafe_webkit_lifecycle_diagnostics(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -458,7 +720,6 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         logs = (
             '$RUNNER_TEMP/webview-observer-stability.log',
             '$RUNNER_TEMP/test.log',
-            '$RUNNER_TEMP/native-webextension-cold.log',
             '$RUNNER_TEMP/ubol-production-host.log',
             '$RUNNER_TEMP/ubol-release-acceptance.log',
         )
@@ -471,6 +732,10 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         for log in logs:
             self.assertIn(log, guard)
             self.assertEqual(guard.count(log), 1)
+        self.assertIn(
+            'for log_path in "$RUNNER_TEMP"/native-webextension-cold-*.log; do', guard
+        )
+        self.assertIn('check_webkit_lifecycle_log "$log_path"', guard)
         self.assertIn('[[ -f "$log" ]] || return 0', guard)
         self.assertIn('if [[ "$grep_status" -ne 1 ]]', guard)
         self.assertIn("violations=1", guard)
@@ -1242,7 +1507,8 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         log_names = (
             "webview-observer-stability.log",
             "test.log",
-            "native-webextension-cold.log",
+            "native-webextension-cold-testOne-attempt-1.log",
+            "native-webextension-cold-testTwo-attempt-2.log",
             "ubol-production-host.log",
             "ubol-release-acceptance.log",
         )
@@ -1293,6 +1559,17 @@ class FloorpCIPythonContractTests(unittest.TestCase):
                         result = run_guard(directory)
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn(log_name, result.stdout)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            for log_name in log_names:
+                (directory / log_name).write_text("clean test output\n")
+            for log_name in log_names[2:4]:
+                (directory / log_name).write_text(signatures[-1] + "\n")
+            result = run_guard(directory)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(log_names[2], result.stdout)
+            self.assertIn(log_names[3], result.stdout)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)

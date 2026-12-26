@@ -6829,11 +6829,11 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             let extensionWebView = WKWebView(frame: .zero, configuration: webViewConfiguration)
             retainedExtensionWebView = extensionWebView
             let navigation = FloorpWebExtensionNavigationWaiter()
-            try await loadBackgroundContent(in: context, strictCompletion: true)
             try await navigation.load(
                 context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
                 in: extensionWebView
             )
+            try await loadBackgroundContent(in: context, strictCompletion: true)
             let runtime = try await extensionWebView.floorpCallAsyncJavaScript(
                 """
                 const extension = await import(browser.runtime.getURL('js/ext.js'));
