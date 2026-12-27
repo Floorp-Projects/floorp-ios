@@ -1,0 +1,1740 @@
+name: PR216 Intel keepalive comparison
+
+on:
+  push:
+    branches:
+      - validation/pr216-intel-ab-fa52380cab-20261227
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr216-intel-comparison-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_PATH: firefox-ios/Client.xcodeproj
+  SCHEME: Fennec
+  CONFIGURATION: Fennec_Testing
+  WEBEXTENSION_XCODE_VERSION: "26.3"
+  WEBEXTENSION_XCODE_BUILD: "17C529"
+  WEBEXTENSION_BUILD_RUNTIME_OS: "26.2"
+  WEBEXTENSION_BUILD_SDK_BUILD: "23C57"
+  WEBEXTENSION_BUILD_RUNTIME_BUILD: "23C54"
+  WEBEXTENSION_MODERN_OS: "26.0"
+  WEBEXTENSION_MODERN_RUNTIME_BUILD: "23A343"
+  WEBEXTENSION_SIMULATOR_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPhone-16
+  CATALOG_A: ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI
+  CATALOG_B: ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUIKeepaliveComparison
+  PRODUCTION_A: ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLBlocksProductionHostTabsAndRendersDashboard
+  PRODUCTION_B: ClientTests/FloorpNativeWebExtensionIntegrationTests/testBundledUBOLBlocksProductionHostTabsAndRendersDashboardKeepaliveComparison
+  RELEASE_ACCEPTANCE: ClientTests/FloorpUBOLWebKitDiagnosticsTests/testOfficialUBOLReleaseAcceptanceGates
+
+jobs:
+  ios-26-2-catalog:
+    name: iOS 26.2 catalog keepalive comparison
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    env:
+      JOB_KEY: ios-26-2-catalog
+      COMPARISON_MODE: catalog
+      TARGET_RUNTIME_OS: "26.2"
+      TARGET_RUNTIME_BUILD: "23C54"
+      RUNTIME_PROVIDER_XCODE_VERSION: "26.3"
+      RUNTIME_PROVIDER_XCODE_BUILD: "17C529"
+      WEBEXTENSION_SIMULATOR_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPhone-17
+      PREPARE_RUNTIME_CACHE: "0"
+    steps:
+      - name: Verify native Intel runner
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          machine="$(uname -m)"
+          hardware="$(/usr/sbin/sysctl -n hw.machine 2>/dev/null || true)"
+          cpu_vendor="$(/usr/sbin/sysctl -n machdep.cpu.vendor 2>/dev/null || true)"
+          set +e
+          translated="$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null)"
+          translated_status=$?
+          set -e
+          if [[ "$cpu_vendor" == "GenuineIntel" && ( "$translated_status" -ne 0 || -z "$translated" ) ]]; then
+            translated=0
+          fi
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$machine" != "x86_64" || "$hardware" != "x86_64" || "$cpu_vendor" != "GenuineIntel" || "$translated" != "0" ]]; then
+            echo "::error::PR216 Intel comparison requires a native x86_64 Intel runner without Rosetta translation"
+            printf 'PR216_INTEL_COMPARISON stage=runner-verify category=error operation_class=runner elapsed_ms=%s status=failed error_class=non-native-intel machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'               "$elapsed_ms" "${machine:-unavailable}" "${hardware:-unavailable}" "${cpu_vendor:-unavailable}" "${translated:-unavailable}"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=runner-verify category=complete operation_class=runner elapsed_ms=%s status=passed machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'             "$elapsed_ms" "$machine" "$hardware" "$cpu_vendor" "$translated"
+
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare PR216 diagnostics package
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-diagnostics-preparation.log"
+          set +e
+          python3 scripts/ci/prepare-pr216-diagnostics.py --repository-root "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/pr216-diagnostics-preparation.json" >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 || ! -s "$RUNNER_TEMP/pr216-diagnostics-preparation.json" ]]; then
+            echo "::error::PR216 diagnostics preparation failed (error_class=diagnostics-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=error operation_class=diagnostics-preparation elapsed_ms=%s status=failed error_class=diagnostics-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=complete operation_class=diagnostics-preparation elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Validate bundled package and comparison selectors
+        timeout-minutes: 20
+        run: |
+          set +e
+          set -u -o pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-package-validation.log"
+          selector_status=0
+          python3 -m unittest discover -s scripts/native-webextensions/tests -p 'test_*.py' >"$log_path" 2>&1
+          unittest_status=$?
+          python3 scripts/native-webextensions/verify_bundled_extensions.py >>"$log_path" 2>&1
+          verify_status=$?
+
+          selectors=(
+            "$CATALOG_A"
+            "$CATALOG_B"
+            "$PRODUCTION_A"
+            "$PRODUCTION_B"
+            "$RELEASE_ACCEPTANCE"
+          )
+          integration_source="firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpNativeWebExtensionIntegrationTests.swift"
+          diagnostics_source="firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpUBOLWebKitDiagnosticsTests.swift"
+          plan_path="firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan"
+          for test_identifier in "${selectors[@]}"; do
+            test_method="${test_identifier##*/}"
+            case "$test_identifier" in
+              ClientTests/FloorpNativeWebExtensionIntegrationTests/*)
+                source_path="$integration_source"
+                ;;
+              ClientTests/FloorpUBOLWebKitDiagnosticsTests/*)
+                source_path="$diagnostics_source"
+                ;;
+              *)
+                selector_status=1
+                continue
+                ;;
+            esac
+            if ! grep -Eq "func[[:space:]]+${test_method}[[:space:]]*\(\)" "$source_path" 2>/dev/null; then
+              selector_status=1
+            fi
+            plan_entry="${test_identifier#ClientTests/}()"
+            plan_count="$(grep -F -c "$plan_entry" "$plan_path" 2>/dev/null || true)"
+            if [[ "$plan_count" != "1" ]]; then
+              selector_status=1
+            fi
+          done
+
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          validation_error_class=none
+          if [[ "$unittest_status" -ne 0 ]]; then
+            validation_error_class=native-webextensions-tests
+          elif [[ "$verify_status" -ne 0 ]]; then
+            validation_error_class=bundled-extension-verify
+          elif [[ "$selector_status" -ne 0 ]]; then
+            validation_error_class=selector-validation
+          fi
+          if [[ "$validation_error_class" != "none" ]]; then
+            echo "::error::PR216 validation failed (error_class=$validation_error_class)"
+            printf 'PR216_INTEL_COMPARISON stage=package-validation category=error operation_class=package-validation elapsed_ms=%s status=failed error_class=%s unittest_status=%s verify_status=%s selector_status=%s\n'               "$elapsed_ms" "$validation_error_class" "$unittest_status" "$verify_status" "$selector_status"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=package-validation category=complete operation_class=package-validation elapsed_ms=%s status=passed selector_count=5\n' "$elapsed_ms"
+
+      - name: Select pinned Xcode and prepare exact simulator runtime
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${TARGET_RUNTIME_OS//./-}"
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          : > "$simulator_inventory"
+
+          fail_runtime() {
+            local error_class="$1"
+            local elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            echo "::error::PR216 runtime preparation failed (error_class=$error_class)"
+            printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=error operation_class=runtime-preparation elapsed_ms=%s status=failed error_class=%s\n'               "$elapsed_ms" "$error_class"
+            exit 1
+          }
+
+          xcode_version="$(<.xcode-version)"
+          [[ "$xcode_version" == "$WEBEXTENSION_XCODE_VERSION" ]] || fail_runtime xcode-pin-mismatch
+          developer_directory="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+          [[ -d "$developer_directory" ]] || fail_runtime xcode-missing
+          sudo xcode-select --switch "$developer_directory" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-select.log" || fail_runtime xcode-select
+          xcodebuild -version >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" 2>&1 || fail_runtime xcode-version-exit
+          grep -Fxq "Xcode $WEBEXTENSION_XCODE_VERSION" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" || fail_runtime xcode-version-mismatch
+          grep -Fxq "Build version $WEBEXTENSION_XCODE_BUILD" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" || fail_runtime xcode-build-mismatch
+
+          provider_directory="/Applications/Xcode_${RUNTIME_PROVIDER_XCODE_VERSION}.app/Contents/Developer"
+          [[ -d "$provider_directory" ]] || fail_runtime runtime-provider-missing
+          DEVELOPER_DIR="$provider_directory" xcodebuild -version >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" 2>&1 || fail_runtime runtime-provider-version-exit
+          grep -Fxq "Xcode $RUNTIME_PROVIDER_XCODE_VERSION" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" || fail_runtime runtime-provider-version-mismatch
+          grep -Fxq "Build version $RUNTIME_PROVIDER_XCODE_BUILD" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" || fail_runtime runtime-provider-build-mismatch
+
+          build_sdk_version="$(xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" || fail_runtime build-sdk-version
+          build_sdk_build="$(xcrun --sdk iphonesimulator --show-sdk-build-version 2>/dev/null)" || fail_runtime build-sdk-build
+          [[ "$build_sdk_version" == "$WEBEXTENSION_BUILD_RUNTIME_OS" && "$build_sdk_build" == "$WEBEXTENSION_BUILD_SDK_BUILD" ]] || fail_runtime build-sdk-mismatch
+          provider_sdk_version="$(DEVELOPER_DIR="$provider_directory" xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" || fail_runtime runtime-provider-sdk
+          [[ "$provider_sdk_version" == "$TARGET_RUNTIME_OS" ]] || fail_runtime runtime-provider-sdk-mismatch
+
+          validate_runtime_storage_inventory() {
+            local inventory="$1"
+            jq -e               'type == "object"
+              and all(to_entries[];
+                (.key | type == "string")
+                and (.key | test("^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$"))
+                and (.value | type == "object")
+                and (.value.identifier == .key)
+                and (.value.runtimeIdentifier | type == "string")
+                and (.value.version | type == "string")
+                and (.value.build | type == "string")
+                and (.value.deletable | type == "boolean"))'               "$inventory" >/dev/null
+          }
+
+          runtime_reclaim_free_before_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+          [[ "$runtime_reclaim_free_before_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-before
+          build_runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${WEBEXTENSION_BUILD_RUNTIME_OS//./-}"
+          runtime_storage_before_reclaim="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-storage-before-reclaim.json"
+          runtime_storage_after_reclaim="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-storage-after-reclaim.json"
+          runtime_delete_candidates="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-delete-candidates.json"
+          runtime_delete_list="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-delete-candidates.tsv"
+          if ! xcrun simctl runtime list -j >"$runtime_storage_before_reclaim" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-inventory-error.log"; then
+            fail_runtime runtime-reclaim-inventory
+          fi
+          validate_runtime_storage_inventory "$runtime_storage_before_reclaim" || fail_runtime runtime-reclaim-inventory-schema
+          runtime_storage_query='[to_entries[]
+            | select(.value.deletable == true)
+            | select(((.value.runtimeIdentifier == $build_runtime
+                and .value.version == $build_version
+                and .value.build == $build_build)
+              or (.value.runtimeIdentifier == $target_runtime
+                and .value.version == $target_version
+                and .value.build == $target_build)) | not)
+            | {uuid: .key,
+                runtimeIdentifier: .value.runtimeIdentifier,
+                version: .value.version,
+                build: .value.build}]
+            | sort_by([.runtimeIdentifier, .version, .build, .uuid])'
+          if ! jq -e             --arg build_runtime "$build_runtime_identifier"             --arg build_version "$WEBEXTENSION_BUILD_RUNTIME_OS"             --arg build_build "$WEBEXTENSION_BUILD_RUNTIME_BUILD"             --arg target_runtime "$runtime_identifier"             --arg target_version "$TARGET_RUNTIME_OS"             --arg target_build "$TARGET_RUNTIME_BUILD"             "$runtime_storage_query"             "$runtime_storage_before_reclaim" >"$runtime_delete_candidates"; then
+            fail_runtime runtime-reclaim-enumerate
+          fi
+          if ! jq -r '.[] | [.uuid, .runtimeIdentifier, .version, .build] | @tsv' "$runtime_delete_candidates" >"$runtime_delete_list"; then
+            fail_runtime runtime-reclaim-list
+          fi
+          runtime_reclaim_count=0
+          while IFS=$'	' read -r runtime_uuid runtime_storage_identifier runtime_storage_version runtime_storage_build; do
+            [[ -n "$runtime_uuid" ]] || continue
+            if [[ ! "$runtime_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]               || [[ -z "$runtime_storage_identifier" ]]               || [[ -z "$runtime_storage_version" ]]               || [[ -z "$runtime_storage_build" ]]; then
+              fail_runtime runtime-reclaim-candidate-invalid
+            fi
+            if [[ "$runtime_storage_identifier" == "$build_runtime_identifier"               && "$runtime_storage_version" == "$WEBEXTENSION_BUILD_RUNTIME_OS"               && "$runtime_storage_build" == "$WEBEXTENSION_BUILD_RUNTIME_BUILD" ]]; then
+              fail_runtime runtime-reclaim-protected-build
+            fi
+            if [[ "$runtime_storage_identifier" == "$runtime_identifier"               && "$runtime_storage_version" == "$TARGET_RUNTIME_OS"               && "$runtime_storage_build" == "$TARGET_RUNTIME_BUILD" ]]; then
+              fail_runtime runtime-reclaim-protected-target
+            fi
+            if ! xcrun simctl runtime delete "$runtime_uuid"               >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-${runtime_reclaim_count}.log" 2>&1; then
+              fail_runtime runtime-reclaim-delete
+            fi
+            runtime_reclaim_count=$((runtime_reclaim_count + 1))
+          done < "$runtime_delete_list"
+
+          runtime_reclaim_complete=0
+          for (( runtime_reclaim_attempt = 1; runtime_reclaim_attempt <= 180; runtime_reclaim_attempt++ )); do
+            if ! xcrun simctl runtime list -j >"$runtime_storage_after_reclaim" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-after-error.log"; then
+              fail_runtime runtime-reclaim-after-inventory
+            fi
+            validate_runtime_storage_inventory "$runtime_storage_after_reclaim" || fail_runtime runtime-reclaim-after-schema
+            if ! remaining_candidate_uuids="$(jq -cer               --slurpfile candidates "$runtime_delete_candidates"               '($candidates[0] | map(.uuid)) as $candidate_uuids
+                | [keys[] as $uuid
+                  | select($candidate_uuids | index($uuid) != null)
+                  | $uuid]
+                | sort'               "$runtime_storage_after_reclaim")"; then
+              fail_runtime runtime-reclaim-verify
+            fi
+            if ! remaining_candidate_count="$(jq -er 'length' <<< "$remaining_candidate_uuids")"; then
+              fail_runtime runtime-reclaim-verify
+            fi
+            if [[ "$remaining_candidate_count" == "0" ]]; then
+              runtime_reclaim_complete=1
+              break
+            fi
+            sleep 2
+          done
+          [[ "$runtime_reclaim_complete" == "1" ]] || fail_runtime runtime-reclaim-timeout
+          runtime_reclaim_free_after_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+          [[ "$runtime_reclaim_free_after_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-after
+          runtime_reclaim_elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=runtime-reclaim category=complete operation_class=runtime-preparation elapsed_ms=%s status=complete reclaimed_count=%s free_before_kb=%s free_after_kb=%s\n' \
+              "$runtime_reclaim_elapsed_ms" "$runtime_reclaim_count" "$runtime_reclaim_free_before_kb" "$runtime_reclaim_free_after_kb"
+
+          runtime_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-inventory-before.json"
+          count_query='[.runtimes[] | select(.identifier == $identifier and .version == $version and .buildversion == $build and .isAvailable == true and (.supportedArchitectures | index("x86_64") != null) and (.supportedDeviceTypes | any(.identifier == $device_type)))] | length'
+          identifier_count_query='[.runtimes[] | select(.identifier == $identifier)] | length'
+          build_runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${WEBEXTENSION_BUILD_RUNTIME_OS//./-}"
+
+          refresh_runtime_inventory() {
+            xcrun simctl list runtimes --json               >"$runtime_inventory" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-inventory-error.log"
+          }
+
+          runtime_counts() {
+            local count_identifier="$1"
+            local count_version="$2"
+            local count_build="$3"
+            local exact_count_value
+            local identifier_count_value
+            exact_count_value="$(jq -er --arg identifier "$count_identifier" --arg version "$count_version" --arg build "$count_build" --arg device_type "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE" "$count_query" "$runtime_inventory" 2>/dev/null)" || return 1
+            identifier_count_value="$(jq -er --arg identifier "$count_identifier" "$identifier_count_query" "$runtime_inventory" 2>/dev/null)" || return 1
+            printf '%s %s\n' "$exact_count_value" "$identifier_count_value"
+          }
+
+          refresh_runtime_inventory || fail_runtime runtime-inventory
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-inventory-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          case "$build_runtime_count:$build_runtime_identifier_count" in
+            0:0)
+              DEVELOPER_DIR="$developer_directory" xcodebuild -downloadPlatform iOS                 -buildVersion "$WEBEXTENSION_BUILD_RUNTIME_BUILD"                 -architectureVariant universal                 >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-build-runtime-download.log" 2>&1 || fail_runtime build-runtime-download
+              ;;
+            1:1)
+              ;;
+            *)
+              fail_runtime build-runtime-inventory-ambiguous
+              ;;
+          esac
+
+          refresh_runtime_inventory || fail_runtime build-runtime-postdownload-inventory
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-postdownload-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          [[ "$build_runtime_count" == "1" && "$build_runtime_identifier_count" == "1" ]] || fail_runtime build-runtime-pin-missing
+
+          if [[ "$runtime_identifier" == "$build_runtime_identifier" && "$TARGET_RUNTIME_BUILD" == "$WEBEXTENSION_BUILD_RUNTIME_BUILD" ]]; then
+            exact_count="$build_runtime_count"
+            identifier_count="$build_runtime_identifier_count"
+          else
+            if ! target_runtime_counts="$(runtime_counts "$runtime_identifier" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD")"; then
+              fail_runtime runtime-inventory-schema
+            fi
+            read -r exact_count identifier_count <<< "$target_runtime_counts"
+          fi
+          case "$exact_count:$identifier_count" in
+            0:0)
+              DEVELOPER_DIR="$provider_directory" xcodebuild -downloadPlatform iOS                 -buildVersion "$TARGET_RUNTIME_BUILD"                 -architectureVariant universal                 >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-download.log" 2>&1 || fail_runtime runtime-download
+              ;;
+            1:1)
+              ;;
+            *)
+              fail_runtime runtime-inventory-ambiguous
+              ;;
+          esac
+
+          [[ "$(xcode-select --print-path)" == "$developer_directory" ]] || fail_runtime xcode-selection-changed
+          refresh_runtime_inventory || fail_runtime runtime-inventory-postdownload
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-final-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          [[ "$build_runtime_count" == "1" && "$build_runtime_identifier_count" == "1" ]] || fail_runtime build-runtime-final-missing
+          if ! target_runtime_counts="$(runtime_counts "$runtime_identifier" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD")"; then
+            fail_runtime runtime-postdownload-schema
+          fi
+          read -r exact_count identifier_count <<< "$target_runtime_counts"
+          [[ "$exact_count" == "1" && "$identifier_count" == "1" ]] || fail_runtime runtime-pin-missing
+
+          if [[ "$PREPARE_RUNTIME_CACHE" == "1" ]]; then
+            /usr/bin/python3 - 720 xcrun simctl runtime dyld_shared_cache update --all               >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-cache.log" 2>&1 <<'PY' || fail_runtime runtime-cache
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+          try:
+              command_status = process.wait(timeout=int(sys.argv[1]))
+          except subprocess.TimeoutExpired:
+              try:
+                  os.killpg(process.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              try:
+                  process.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              command_status = 124
+          sys.exit(command_status)
+          PY
+          fi
+
+          initial_name="PR216 ${JOB_KEY} initial ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! initial_simulator_id="$(xcrun simctl create "$initial_name" "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE" "$runtime_identifier" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-initial-simulator-create-error.log")"; then
+            fail_runtime initial-simulator-create
+          fi
+          if [[ ! "$initial_simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+            fail_runtime initial-simulator-id
+          fi
+          printf '%s\n' "$initial_simulator_id" >> "$simulator_inventory"
+          initial_destination="platform=iOS Simulator,id=$initial_simulator_id,arch=x86_64"
+          {
+            printf 'INITIAL_SIMULATOR_ID=%s\n' "$initial_simulator_id"
+            printf 'INITIAL_DESTINATION=%s\n' "$initial_destination"
+          } >> "$GITHUB_ENV"
+
+          macos_version="$(sw_vers -productVersion 2>/dev/null || printf unknown)"
+          cat >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt" <<EOF
+          PR216_INTEL_RUNNER_FINGERPRINT macos_version=$macos_version machine=x86_64 rosetta_translated=0 xcode_version=$WEBEXTENSION_XCODE_VERSION xcode_build=$WEBEXTENSION_XCODE_BUILD runtime_ios=$TARGET_RUNTIME_OS runtime_build=$TARGET_RUNTIME_BUILD simulator_arch=x86_64
+          EOF
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=complete operation_class=runtime-preparation elapsed_ms=%s status=passed runtime_ios=%s runtime_build=%s\n'             "$elapsed_ms" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD"
+
+      - name: Bootstrap generated sources
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-bootstrap.log"
+          set +e
+          CI=true ./bootstrap.sh firefox >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 bootstrap failed (error_class=bootstrap-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=bootstrap category=error operation_class=bootstrap elapsed_ms=%s status=failed error_class=bootstrap-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=bootstrap category=complete operation_class=bootstrap elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Resolve Swift packages
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-package-resolve.log"
+          set +e
+          xcodebuild -resolvePackageDependencies             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -onlyUsePackageVersionsFromResolvedFile             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 Swift package resolution failed (error_class=package-resolve-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=package-resolve category=error operation_class=package-resolve elapsed_ms=%s status=failed error_class=package-resolve-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=package-resolve category=complete operation_class=package-resolve elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Verify initial simulator destination
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          destination_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-destinations.log"
+          eligible_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-eligible-destinations.log"
+          set +e
+          xcodebuild -showdestinations             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             >"$destination_log" 2>&1
+          command_status=$?
+          set -e
+          awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null || true
+          if [[ "$command_status" -ne 0 ]] || ! grep -Fq "id:$INITIAL_SIMULATOR_ID" "$eligible_log"; then
+            elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            echo "::error::PR216 initial simulator destination is unavailable (error_class=destination-unavailable)"
+            printf 'PR216_INTEL_COMPARISON stage=destination-verify category=error operation_class=simulator-create elapsed_ms=%s status=failed error_class=destination-unavailable\n' "$elapsed_ms"
+            exit 1
+          fi
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=destination-verify category=complete operation_class=simulator-create elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Build for testing once
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-build.log"
+          set +e
+          xcodebuild build-for-testing -quiet             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -configuration "$CONFIGURATION"             -destination "$INITIAL_DESTINATION"             -testPlan FloorpCI             -derivedDataPath "$RUNNER_TEMP/DerivedData"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             -skipMacroValidation             COMPILER_INDEX_STORE_ENABLE=NO             CODE_SIGN_IDENTITY=             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 build-for-testing failed (error_class=build-xcodebuild-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=build category=error operation_class=build elapsed_ms=%s status=failed error_class=build-xcodebuild-exit xcodebuild_status=%s\n'               "$elapsed_ms" "$command_status"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=build category=complete operation_class=build elapsed_ms=%s status=passed build_count=1\n' "$elapsed_ms"
+
+      - name: Run comparison arms without retries
+        timeout-minutes: 120
+        run: |
+          set +e
+          set -u -o pipefail
+          overall_status=0
+          results_manifest="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-results.tsv"
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          : > "$results_manifest"
+
+          now_ms() {
+            python3 -c 'import time; print(int(time.time() * 1000))'
+          }
+
+          run_bounded() {
+            local timeout_seconds="$1"
+            local log_path="$2"
+            shift 2
+            /usr/bin/python3 - "$timeout_seconds" "$@" >"$log_path" 2>&1 <<'PY'
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          timeout_seconds = int(sys.argv[1])
+          command = sys.argv[2:]
+          stdout_path = os.environ.get("PR216_BOUND_STDOUT")
+          stderr_path = os.environ.get("PR216_BOUND_STDERR")
+          stdout_handle = open(stdout_path, "wb") if stdout_path else None
+          stderr_handle = open(stderr_path, "wb") if stderr_path else None
+          process = None
+          command_status = 1
+          try:
+              popen_options = {"start_new_session": True}
+              if stdout_handle is not None:
+                  popen_options["stdout"] = stdout_handle
+              if stderr_handle is not None:
+                  popen_options["stderr"] = stderr_handle
+              process = subprocess.Popen(command, **popen_options)
+              try:
+                  command_status = process.wait(timeout=timeout_seconds)
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      process.wait(timeout=10)
+                      command_status = 124
+                  except subprocess.TimeoutExpired:
+                      command_status = 125
+          finally:
+              for handle in (stdout_handle, stderr_handle):
+                  if handle is not None:
+                      handle.close()
+          sys.exit(command_status)
+          PY
+          }
+
+          extract_safe_evidence() {
+            local input_log="$1"
+            local output_file="$2"
+            /usr/bin/python3 - "$input_log" "$output_file" <<'PY'
+          import re
+          import sys
+
+          stages = (
+              "catalog-script-start|catalog-import-extension|catalog-import-config|"
+              "catalog-import-debug|catalog-initial-readiness|catalog-import-reconcile|"
+              "catalog-reconcile-protection|catalog-final-readiness|"
+              "catalog-registered-content-scripts|restore|restore-validate|restore-begin|"
+              "restore-interrupted-reconcile|restore-apply|restore-commit|"
+              "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
+              "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
+              "reconcile-dnr|reconcile-finalize|keepalive-catalog-reconcile-protection|"
+              "keepalive-user-rule-final-restore"
+          )
+          operation_classes = (
+              "restore-validate|restore-begin|restore-interrupted-reconcile|restore-apply|"
+              "restore-commit|restore-commit-reconcile|rollback-request|rollback-reconcile|"
+              "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
+              "reconcile-dnr|reconcile-finalize|restore-unknown|rollback-unknown|unknown"
+          )
+          marker = re.compile(
+              r"FLOORP_UBOL_STARTUP_STAGE stage=(" + stages + r")"
+              r"(?: category=(start|complete|error)(?: operation_class=(" + operation_classes + r"))?)?"
+              r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
+          )
+          counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
+              sys.argv[2], "w", encoding="utf-8"
+          ) as output:
+              for line in source:
+                  match = marker.search(line)
+                  if match:
+                      safe = "FLOORP_UBOL_STARTUP_STAGE stage=" + match.group(1)
+                      if match.group(2) is not None:
+                          safe += " category=" + match.group(2)
+                      if match.group(3) is not None:
+                          safe += " operation_class=" + match.group(3)
+                      safe += " elapsed_ms=" + match.group(4)
+                      if match.group(5) is not None:
+                          safe += " ping_count=" + match.group(5)
+                      output.write(safe + "\n")
+                      continue
+                  counter_match = counter.search(line)
+                  if counter_match:
+                      output.write(counter_match.group(0) + "\n")
+          PY
+          }
+
+          cleanup_simulator() {
+            local simulator_id="$1"
+            local arm="$2"
+            local cleanup_status=0
+            if [[ ! "$simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+              return 1
+            fi
+            run_bounded 60 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-shutdown.log" xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1
+            run_bounded 60 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-delete.log" xcrun simctl delete "$simulator_id" >/dev/null 2>&1
+            delete_status=$?
+            if [[ "$delete_status" -eq 0 ]]; then
+              grep -F -x -v "$simulator_id" "$simulator_inventory" >"$simulator_inventory.next" 2>/dev/null || true
+              mv "$simulator_inventory.next" "$simulator_inventory" 2>/dev/null || true
+            else
+              cleanup_status=1
+            fi
+            return "$cleanup_status"
+          }
+
+          prepare_simulator() {
+            local arm="$1"
+            local use_initial="$2"
+            prepared_simulator_id=""
+            prepared_destination=""
+            if [[ "$use_initial" == "1" ]]; then
+              prepared_simulator_id="$INITIAL_SIMULATOR_ID"
+              prepared_destination="$INITIAL_DESTINATION"
+            else
+              local simulator_name="PR216 ${JOB_KEY} ${arm} ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+              local create_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-create.log"
+              if ! run_bounded 120 "$create_log" xcrun simctl create                 "$simulator_name"                 "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE"                 "com.apple.CoreSimulator.SimRuntime.iOS-${TARGET_RUNTIME_OS//./-}"; then
+                return 1
+              fi
+              prepared_simulator_id="$(grep -E '^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$' "$create_log" 2>/dev/null | head -n 1)"
+              if [[ ! "$prepared_simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+                return 1
+              fi
+              printf '%s\n' "$prepared_simulator_id" >> "$simulator_inventory"
+              prepared_destination="platform=iOS Simulator,id=$prepared_simulator_id,arch=x86_64"
+              local destination_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-destinations.log"
+              local eligible_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-eligible-destinations.log"
+              if ! run_bounded 120 "$destination_log" xcodebuild -showdestinations                 -project "$PROJECT_PATH"                 -scheme "$SCHEME"                 -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"                 -disableAutomaticPackageResolution                 -onlyUsePackageVersionsFromResolvedFile; then
+                return 1
+              fi
+              awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null
+              if ! grep -Fq "id:$prepared_simulator_id" "$eligible_log"; then
+                return 1
+              fi
+            fi
+            if ! run_bounded 720 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-boot.log"               xcrun simctl bootstatus "$prepared_simulator_id" -b; then
+              return 1
+            fi
+            return 0
+          }
+
+          run_test_arm() {
+            local arm="$1"
+            local test_identifier="$2"
+            local opt_in_ubol="$3"
+            local completion_marker="$4"
+            local test_timeout="$5"
+            local use_initial="$6"
+            local started_ms="$(now_ms)"
+            local test_method="${test_identifier##*/}"
+            local log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}.log"
+            local result_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}.xcresult"
+            local results_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-tests.json"
+            local checker_stdout="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stdout"
+            local checker_stderr="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stderr"
+            local export_error="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export.log"
+            local evidence_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-safe-evidence.txt"
+            local xcodebuild_status_text=na
+            local result_text=unavailable
+            local test_status=infrastructure
+            local error_class=simulator-preparation
+            local marker_count=0
+            local keepalive_marker_count=0
+
+            if prepare_simulator "$arm" "$use_initial"; then
+              local command=(
+                xcodebuild test-without-building
+                -project "$PROJECT_PATH"
+                -scheme "$SCHEME"
+                -configuration "$CONFIGURATION"
+                -destination "$prepared_destination"
+                -testPlan FloorpCI
+                -derivedDataPath "$RUNNER_TEMP/DerivedData"
+                -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+                -disableAutomaticPackageResolution
+                -onlyUsePackageVersionsFromResolvedFile
+                -skipMacroValidation
+                "-only-testing:$test_identifier"
+                -test-timeouts-enabled YES
+                -default-test-execution-time-allowance "$test_timeout"
+                -maximum-test-execution-time-allowance "$test_timeout"
+                -resultBundlePath "$result_path"
+                CODE_SIGN_IDENTITY=
+                CODE_SIGNING_REQUIRED=NO
+                CODE_SIGNING_ALLOWED=NO
+              )
+              if [[ "$opt_in_ubol" == "1" ]]; then
+                run_bounded 1200 "$log_path" env TEST_RUNNER_FLOORP_RUN_UBOL_DNR_DIAGNOSTICS=1 "${command[@]}"
+                xcodebuild_status=$?
+              else
+                run_bounded 1200 "$log_path" "${command[@]}"
+                xcodebuild_status=$?
+              fi
+              xcodebuild_status_text="$xcodebuild_status"
+              error_class=result-missing
+
+              if [[ "$xcodebuild_status" -eq 124 ]]; then
+                error_class=xcodebuild-timeout
+              elif [[ "$xcodebuild_status" -eq 125 ]]; then
+                error_class=xcodebuild-timeout-kill
+              elif [[ -f "$log_path" ]] && grep -Fq "Fatal error: No definition registered for type:" "$log_path"; then
+                error_class=teardown-dependency
+              elif [[ ! -d "$result_path" ]]; then
+                error_class=result-missing
+              elif ! PR216_BOUND_STDOUT="$results_path" PR216_BOUND_STDERR="$export_error" run_bounded 120 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export-wrapper.log" xcrun xcresulttool get test-results tests --path "$result_path" --format json; then
+                error_class=result-export
+              elif ! python3 scripts/ci/check-xctest-single-result.py --results "$results_path" --test "${test_identifier}()" >"$checker_stdout" 2>"$checker_stderr"; then
+                error_class=result-checker
+              else
+                result_text="$(cat "$checker_stdout")"
+                if [[ "$result_text" != "Passed" && "$result_text" != "Failed" ]]; then
+                  error_class=result-checker-output
+                elif [[ "$result_text" == "Passed" && "$xcodebuild_status" -eq 0 ]]                   && grep -Fq "${test_method}]' passed" "$log_path"                   && { [[ -z "$completion_marker" ]] || grep -Fq "$completion_marker" "$log_path"; }; then
+                  test_status=passed
+                  error_class=none
+                elif [[ "$result_text" == "Failed" && "$xcodebuild_status" -eq 65 ]]; then
+                  test_status=failed
+                  error_class=test-failed
+                else
+                  test_status=inconsistent
+                  error_class=inconsistent-evidence
+                fi
+              fi
+            fi
+
+            if [[ -f "$log_path" ]]; then
+              extract_safe_evidence "$log_path" "$evidence_path"
+              if [[ -f "$evidence_path" ]]; then
+                cat "$evidence_path"
+                marker_count="$(wc -l < "$evidence_path" | tr -d ' ')"
+                keepalive_marker_count="$(grep -c 'stage=keepalive-' "$evidence_path" 2>/dev/null || true)"
+              fi
+            fi
+            if [[ "$arm" == "arm-b" && "$keepalive_marker_count" == "0" ]]; then
+              if [[ "$test_status" == "passed" ]]; then
+                test_status=evidence-missing
+                error_class=keepalive-evidence-missing
+              elif [[ "$error_class" == "none" ]]; then
+                error_class=keepalive-evidence-missing
+              fi
+            fi
+            if [[ "$test_status" != "passed" ]]; then
+              overall_status=1
+            fi
+            if [[ -n "$prepared_simulator_id" ]]; then
+              if ! cleanup_simulator "$prepared_simulator_id" "$arm"; then
+                overall_status=1
+                if [[ "$error_class" == "none" ]]; then
+                  error_class=simulator-cleanup
+                fi
+              fi
+            fi
+
+            local elapsed_ms=$(( "$(now_ms)" - started_ms ))
+            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
+          }
+
+          if [[ "$COMPARISON_MODE" == "catalog" ]]; then
+            run_test_arm arm-a "$CATALOG_A" 0 "" 720 1
+            run_test_arm arm-b "$CATALOG_B" 0 "" 720 0
+          elif [[ "$COMPARISON_MODE" == "production-host" ]]; then
+            run_test_arm arm-a "$PRODUCTION_A" 0 "" 720 1
+            run_test_arm arm-b "$PRODUCTION_B" 0 "" 720 0
+            run_test_arm release "$RELEASE_ACCEPTANCE" 1 "FLOORP_UBOL_RELEASE_GATE report" 720 0
+          else
+            echo "::error::Unknown PR216 comparison mode"
+            overall_status=1
+          fi
+
+          exit "$overall_status"
+
+      - name: Reject unsafe WebKit lifecycle diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          violations=0
+          callback_signature="Completion handler for function call is no longer reach"
+          callback_signature+="able"
+          transition_signature="Invalid"
+          transition_signature+="Transition"
+          open_tab_signature="Error for open new "
+          open_tab_signature+="tab"
+          current_window_signature="Current window for "
+          current_window_signature+="page"
+          tabs_create_signature="Promise rejected: Invalid call to tabs."
+          tabs_create_signature+="create()"
+
+          check_signature() {
+            local log="$1"
+            local signature="$2"
+            local grep_status
+            if grep -Fq -- "$signature" "$log"; then
+              echo "::error::$(basename "$log") contains an unsafe WebKit lifecycle diagnostic"
+              violations=1
+            else
+              grep_status=$?
+              if [[ "$grep_status" -ne 1 ]]; then
+                echo "::error::$(basename "$log") could not be scanned (grep exited $grep_status)"
+                violations=1
+              fi
+            fi
+          }
+
+          for log in "$RUNNER_TEMP"/pr216-intel-${JOB_KEY}-*.log; do
+            [[ -f "$log" ]] || continue
+            check_signature "$log" "$callback_signature"
+            check_signature "$log" "$transition_signature"
+            check_signature "$log" "$open_tab_signature"
+            check_signature "$log" "$current_window_signature"
+            check_signature "$log" "$tabs_create_signature"
+          done
+          exit "$violations"
+
+      - name: Emit bounded comparison evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          fingerprint_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt"
+          if [[ -f "$fingerprint_path" ]]; then
+            cat "$fingerprint_path"
+          else
+            echo 'PR216_INTEL_RUNNER_FINGERPRINT status=unavailable'
+          fi
+          results_manifest="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-results.tsv"
+          total_count=0
+          passed_count=0
+          failed_count=0
+          if [[ -f "$results_manifest" ]]; then
+            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count; do
+              [[ -n "$arm" ]] || continue
+              total_count=$((total_count + 1))
+              if [[ "$status" == "passed" ]]; then
+                passed_count=$((passed_count + 1))
+              else
+                failed_count=$((failed_count + 1))
+              fi
+              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count"
+            done < "$results_manifest"
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=evidence-summary category=complete operation_class=summary elapsed_ms=0 status=complete total_count=%s passed_count=%s not_passed_count=%s\n'             "$total_count" "$passed_count" "$failed_count"
+
+      - name: Remove comparison simulators
+        if: always()
+        run: |
+          set +e
+          set -u -o pipefail
+          cleanup_failures=0
+          cleaned_count=0
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          if [[ -f "$simulator_inventory" ]]; then
+            while IFS= read -r simulator_id; do
+              [[ -n "$simulator_id" ]] || continue
+              if [[ ! "$simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+                cleanup_failures=$((cleanup_failures + 1))
+                continue
+              fi
+              xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
+              xcrun simctl delete "$simulator_id" >/dev/null 2>&1
+              delete_status=$?
+              if [[ "$delete_status" -ne 0 ]]; then
+                cleanup_failures=$((cleanup_failures + 1))
+              else
+                cleaned_count=$((cleaned_count + 1))
+              fi
+            done < "$simulator_inventory"
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=simulator-cleanup category=complete operation_class=cleanup elapsed_ms=0 status=%s cleaned_count=%s cleanup_failure_count=%s\n'             "$([[ "$cleanup_failures" -eq 0 ]] && printf passed || printf failed)"             "$cleaned_count"             "$cleanup_failures"
+          if [[ "$cleanup_failures" -ne 0 ]]; then
+            exit 1
+          fi
+
+  ios-26-0-production-host:
+    name: iOS 26.0 production-host keepalive comparison
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    env:
+      JOB_KEY: ios-26-0-production-host
+      COMPARISON_MODE: production-host
+      TARGET_RUNTIME_OS: "26.0"
+      TARGET_RUNTIME_BUILD: "23A343"
+      RUNTIME_PROVIDER_XCODE_VERSION: "26.0.1"
+      RUNTIME_PROVIDER_XCODE_BUILD: "17A400"
+      WEBEXTENSION_SIMULATOR_DEVICE_TYPE: com.apple.CoreSimulator.SimDeviceType.iPhone-16
+      PREPARE_RUNTIME_CACHE: "1"
+    steps:
+      - name: Verify native Intel runner
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          machine="$(uname -m)"
+          hardware="$(/usr/sbin/sysctl -n hw.machine 2>/dev/null || true)"
+          cpu_vendor="$(/usr/sbin/sysctl -n machdep.cpu.vendor 2>/dev/null || true)"
+          set +e
+          translated="$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null)"
+          translated_status=$?
+          set -e
+          if [[ "$cpu_vendor" == "GenuineIntel" && ( "$translated_status" -ne 0 || -z "$translated" ) ]]; then
+            translated=0
+          fi
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$machine" != "x86_64" || "$hardware" != "x86_64" || "$cpu_vendor" != "GenuineIntel" || "$translated" != "0" ]]; then
+            echo "::error::PR216 Intel comparison requires a native x86_64 Intel runner without Rosetta translation"
+            printf 'PR216_INTEL_COMPARISON stage=runner-verify category=error operation_class=runner elapsed_ms=%s status=failed error_class=non-native-intel machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'               "$elapsed_ms" "${machine:-unavailable}" "${hardware:-unavailable}" "${cpu_vendor:-unavailable}" "${translated:-unavailable}"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=runner-verify category=complete operation_class=runner elapsed_ms=%s status=passed machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'             "$elapsed_ms" "$machine" "$hardware" "$cpu_vendor" "$translated"
+
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare PR216 diagnostics package
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-diagnostics-preparation.log"
+          set +e
+          python3 scripts/ci/prepare-pr216-diagnostics.py --repository-root "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/pr216-diagnostics-preparation.json" >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 || ! -s "$RUNNER_TEMP/pr216-diagnostics-preparation.json" ]]; then
+            echo "::error::PR216 diagnostics preparation failed (error_class=diagnostics-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=error operation_class=diagnostics-preparation elapsed_ms=%s status=failed error_class=diagnostics-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=complete operation_class=diagnostics-preparation elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Validate bundled package and comparison selectors
+        timeout-minutes: 20
+        run: |
+          set +e
+          set -u -o pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-package-validation.log"
+          selector_status=0
+          python3 -m unittest discover -s scripts/native-webextensions/tests -p 'test_*.py' >"$log_path" 2>&1
+          unittest_status=$?
+          python3 scripts/native-webextensions/verify_bundled_extensions.py >>"$log_path" 2>&1
+          verify_status=$?
+
+          selectors=(
+            "$CATALOG_A"
+            "$CATALOG_B"
+            "$PRODUCTION_A"
+            "$PRODUCTION_B"
+            "$RELEASE_ACCEPTANCE"
+          )
+          integration_source="firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpNativeWebExtensionIntegrationTests.swift"
+          diagnostics_source="firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpUBOLWebKitDiagnosticsTests.swift"
+          plan_path="firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan"
+          for test_identifier in "${selectors[@]}"; do
+            test_method="${test_identifier##*/}"
+            case "$test_identifier" in
+              ClientTests/FloorpNativeWebExtensionIntegrationTests/*)
+                source_path="$integration_source"
+                ;;
+              ClientTests/FloorpUBOLWebKitDiagnosticsTests/*)
+                source_path="$diagnostics_source"
+                ;;
+              *)
+                selector_status=1
+                continue
+                ;;
+            esac
+            if ! grep -Eq "func[[:space:]]+${test_method}[[:space:]]*\(\)" "$source_path" 2>/dev/null; then
+              selector_status=1
+            fi
+            plan_entry="${test_identifier#ClientTests/}()"
+            plan_count="$(grep -F -c "$plan_entry" "$plan_path" 2>/dev/null || true)"
+            if [[ "$plan_count" != "1" ]]; then
+              selector_status=1
+            fi
+          done
+
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          validation_error_class=none
+          if [[ "$unittest_status" -ne 0 ]]; then
+            validation_error_class=native-webextensions-tests
+          elif [[ "$verify_status" -ne 0 ]]; then
+            validation_error_class=bundled-extension-verify
+          elif [[ "$selector_status" -ne 0 ]]; then
+            validation_error_class=selector-validation
+          fi
+          if [[ "$validation_error_class" != "none" ]]; then
+            echo "::error::PR216 validation failed (error_class=$validation_error_class)"
+            printf 'PR216_INTEL_COMPARISON stage=package-validation category=error operation_class=package-validation elapsed_ms=%s status=failed error_class=%s unittest_status=%s verify_status=%s selector_status=%s\n'               "$elapsed_ms" "$validation_error_class" "$unittest_status" "$verify_status" "$selector_status"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=package-validation category=complete operation_class=package-validation elapsed_ms=%s status=passed selector_count=5\n' "$elapsed_ms"
+
+      - name: Select pinned Xcode and prepare exact simulator runtime
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${TARGET_RUNTIME_OS//./-}"
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          : > "$simulator_inventory"
+
+          fail_runtime() {
+            local error_class="$1"
+            local elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            echo "::error::PR216 runtime preparation failed (error_class=$error_class)"
+            printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=error operation_class=runtime-preparation elapsed_ms=%s status=failed error_class=%s\n'               "$elapsed_ms" "$error_class"
+            exit 1
+          }
+
+          xcode_version="$(<.xcode-version)"
+          [[ "$xcode_version" == "$WEBEXTENSION_XCODE_VERSION" ]] || fail_runtime xcode-pin-mismatch
+          developer_directory="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+          [[ -d "$developer_directory" ]] || fail_runtime xcode-missing
+          sudo xcode-select --switch "$developer_directory" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-select.log" || fail_runtime xcode-select
+          xcodebuild -version >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" 2>&1 || fail_runtime xcode-version-exit
+          grep -Fxq "Xcode $WEBEXTENSION_XCODE_VERSION" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" || fail_runtime xcode-version-mismatch
+          grep -Fxq "Build version $WEBEXTENSION_XCODE_BUILD" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-xcode-version.log" || fail_runtime xcode-build-mismatch
+
+          provider_directory="/Applications/Xcode_${RUNTIME_PROVIDER_XCODE_VERSION}.app/Contents/Developer"
+          [[ -d "$provider_directory" ]] || fail_runtime runtime-provider-missing
+          DEVELOPER_DIR="$provider_directory" xcodebuild -version >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" 2>&1 || fail_runtime runtime-provider-version-exit
+          grep -Fxq "Xcode $RUNTIME_PROVIDER_XCODE_VERSION" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" || fail_runtime runtime-provider-version-mismatch
+          grep -Fxq "Build version $RUNTIME_PROVIDER_XCODE_BUILD" "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-provider-version.log" || fail_runtime runtime-provider-build-mismatch
+
+          build_sdk_version="$(xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" || fail_runtime build-sdk-version
+          build_sdk_build="$(xcrun --sdk iphonesimulator --show-sdk-build-version 2>/dev/null)" || fail_runtime build-sdk-build
+          [[ "$build_sdk_version" == "$WEBEXTENSION_BUILD_RUNTIME_OS" && "$build_sdk_build" == "$WEBEXTENSION_BUILD_SDK_BUILD" ]] || fail_runtime build-sdk-mismatch
+          provider_sdk_version="$(DEVELOPER_DIR="$provider_directory" xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null)" || fail_runtime runtime-provider-sdk
+          [[ "$provider_sdk_version" == "$TARGET_RUNTIME_OS" ]] || fail_runtime runtime-provider-sdk-mismatch
+
+          validate_runtime_storage_inventory() {
+            local inventory="$1"
+            jq -e               'type == "object"
+              and all(to_entries[];
+                (.key | type == "string")
+                and (.key | test("^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$"))
+                and (.value | type == "object")
+                and (.value.identifier == .key)
+                and (.value.runtimeIdentifier | type == "string")
+                and (.value.version | type == "string")
+                and (.value.build | type == "string")
+                and (.value.deletable | type == "boolean"))'               "$inventory" >/dev/null
+          }
+
+          runtime_reclaim_free_before_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+          [[ "$runtime_reclaim_free_before_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-before
+          build_runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${WEBEXTENSION_BUILD_RUNTIME_OS//./-}"
+          runtime_storage_before_reclaim="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-storage-before-reclaim.json"
+          runtime_storage_after_reclaim="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-storage-after-reclaim.json"
+          runtime_delete_candidates="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-delete-candidates.json"
+          runtime_delete_list="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-delete-candidates.tsv"
+          if ! xcrun simctl runtime list -j >"$runtime_storage_before_reclaim" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-inventory-error.log"; then
+            fail_runtime runtime-reclaim-inventory
+          fi
+          validate_runtime_storage_inventory "$runtime_storage_before_reclaim" || fail_runtime runtime-reclaim-inventory-schema
+          runtime_storage_query='[to_entries[]
+            | select(.value.deletable == true)
+            | select(((.value.runtimeIdentifier == $build_runtime
+                and .value.version == $build_version
+                and .value.build == $build_build)
+              or (.value.runtimeIdentifier == $target_runtime
+                and .value.version == $target_version
+                and .value.build == $target_build)) | not)
+            | {uuid: .key,
+                runtimeIdentifier: .value.runtimeIdentifier,
+                version: .value.version,
+                build: .value.build}]
+            | sort_by([.runtimeIdentifier, .version, .build, .uuid])'
+          if ! jq -e             --arg build_runtime "$build_runtime_identifier"             --arg build_version "$WEBEXTENSION_BUILD_RUNTIME_OS"             --arg build_build "$WEBEXTENSION_BUILD_RUNTIME_BUILD"             --arg target_runtime "$runtime_identifier"             --arg target_version "$TARGET_RUNTIME_OS"             --arg target_build "$TARGET_RUNTIME_BUILD"             "$runtime_storage_query"             "$runtime_storage_before_reclaim" >"$runtime_delete_candidates"; then
+            fail_runtime runtime-reclaim-enumerate
+          fi
+          if ! jq -r '.[] | [.uuid, .runtimeIdentifier, .version, .build] | @tsv' "$runtime_delete_candidates" >"$runtime_delete_list"; then
+            fail_runtime runtime-reclaim-list
+          fi
+          runtime_reclaim_count=0
+          while IFS=$'	' read -r runtime_uuid runtime_storage_identifier runtime_storage_version runtime_storage_build; do
+            [[ -n "$runtime_uuid" ]] || continue
+            if [[ ! "$runtime_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]               || [[ -z "$runtime_storage_identifier" ]]               || [[ -z "$runtime_storage_version" ]]               || [[ -z "$runtime_storage_build" ]]; then
+              fail_runtime runtime-reclaim-candidate-invalid
+            fi
+            if [[ "$runtime_storage_identifier" == "$build_runtime_identifier"               && "$runtime_storage_version" == "$WEBEXTENSION_BUILD_RUNTIME_OS"               && "$runtime_storage_build" == "$WEBEXTENSION_BUILD_RUNTIME_BUILD" ]]; then
+              fail_runtime runtime-reclaim-protected-build
+            fi
+            if [[ "$runtime_storage_identifier" == "$runtime_identifier"               && "$runtime_storage_version" == "$TARGET_RUNTIME_OS"               && "$runtime_storage_build" == "$TARGET_RUNTIME_BUILD" ]]; then
+              fail_runtime runtime-reclaim-protected-target
+            fi
+            if ! xcrun simctl runtime delete "$runtime_uuid"               >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-${runtime_reclaim_count}.log" 2>&1; then
+              fail_runtime runtime-reclaim-delete
+            fi
+            runtime_reclaim_count=$((runtime_reclaim_count + 1))
+          done < "$runtime_delete_list"
+
+          runtime_reclaim_complete=0
+          for (( runtime_reclaim_attempt = 1; runtime_reclaim_attempt <= 180; runtime_reclaim_attempt++ )); do
+            if ! xcrun simctl runtime list -j >"$runtime_storage_after_reclaim" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-reclaim-after-error.log"; then
+              fail_runtime runtime-reclaim-after-inventory
+            fi
+            validate_runtime_storage_inventory "$runtime_storage_after_reclaim" || fail_runtime runtime-reclaim-after-schema
+            if ! remaining_candidate_uuids="$(jq -cer               --slurpfile candidates "$runtime_delete_candidates"               '($candidates[0] | map(.uuid)) as $candidate_uuids
+                | [keys[] as $uuid
+                  | select($candidate_uuids | index($uuid) != null)
+                  | $uuid]
+                | sort'               "$runtime_storage_after_reclaim")"; then
+              fail_runtime runtime-reclaim-verify
+            fi
+            if ! remaining_candidate_count="$(jq -er 'length' <<< "$remaining_candidate_uuids")"; then
+              fail_runtime runtime-reclaim-verify
+            fi
+            if [[ "$remaining_candidate_count" == "0" ]]; then
+              runtime_reclaim_complete=1
+              break
+            fi
+            sleep 2
+          done
+          [[ "$runtime_reclaim_complete" == "1" ]] || fail_runtime runtime-reclaim-timeout
+          runtime_reclaim_free_after_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+          [[ "$runtime_reclaim_free_after_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-after
+          runtime_reclaim_elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=runtime-reclaim category=complete operation_class=runtime-preparation elapsed_ms=%s status=complete reclaimed_count=%s free_before_kb=%s free_after_kb=%s\n' \
+              "$runtime_reclaim_elapsed_ms" "$runtime_reclaim_count" "$runtime_reclaim_free_before_kb" "$runtime_reclaim_free_after_kb"
+
+          runtime_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-inventory-before.json"
+          count_query='[.runtimes[] | select(.identifier == $identifier and .version == $version and .buildversion == $build and .isAvailable == true and (.supportedArchitectures | index("x86_64") != null) and (.supportedDeviceTypes | any(.identifier == $device_type)))] | length'
+          identifier_count_query='[.runtimes[] | select(.identifier == $identifier)] | length'
+          build_runtime_identifier="com.apple.CoreSimulator.SimRuntime.iOS-${WEBEXTENSION_BUILD_RUNTIME_OS//./-}"
+
+          refresh_runtime_inventory() {
+            xcrun simctl list runtimes --json               >"$runtime_inventory" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-inventory-error.log"
+          }
+
+          runtime_counts() {
+            local count_identifier="$1"
+            local count_version="$2"
+            local count_build="$3"
+            local exact_count_value
+            local identifier_count_value
+            exact_count_value="$(jq -er --arg identifier "$count_identifier" --arg version "$count_version" --arg build "$count_build" --arg device_type "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE" "$count_query" "$runtime_inventory" 2>/dev/null)" || return 1
+            identifier_count_value="$(jq -er --arg identifier "$count_identifier" "$identifier_count_query" "$runtime_inventory" 2>/dev/null)" || return 1
+            printf '%s %s\n' "$exact_count_value" "$identifier_count_value"
+          }
+
+          refresh_runtime_inventory || fail_runtime runtime-inventory
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-inventory-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          case "$build_runtime_count:$build_runtime_identifier_count" in
+            0:0)
+              DEVELOPER_DIR="$developer_directory" xcodebuild -downloadPlatform iOS                 -buildVersion "$WEBEXTENSION_BUILD_RUNTIME_BUILD"                 -architectureVariant universal                 >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-build-runtime-download.log" 2>&1 || fail_runtime build-runtime-download
+              ;;
+            1:1)
+              ;;
+            *)
+              fail_runtime build-runtime-inventory-ambiguous
+              ;;
+          esac
+
+          refresh_runtime_inventory || fail_runtime build-runtime-postdownload-inventory
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-postdownload-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          [[ "$build_runtime_count" == "1" && "$build_runtime_identifier_count" == "1" ]] || fail_runtime build-runtime-pin-missing
+
+          if [[ "$runtime_identifier" == "$build_runtime_identifier" && "$TARGET_RUNTIME_BUILD" == "$WEBEXTENSION_BUILD_RUNTIME_BUILD" ]]; then
+            exact_count="$build_runtime_count"
+            identifier_count="$build_runtime_identifier_count"
+          else
+            if ! target_runtime_counts="$(runtime_counts "$runtime_identifier" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD")"; then
+              fail_runtime runtime-inventory-schema
+            fi
+            read -r exact_count identifier_count <<< "$target_runtime_counts"
+          fi
+          case "$exact_count:$identifier_count" in
+            0:0)
+              DEVELOPER_DIR="$provider_directory" xcodebuild -downloadPlatform iOS                 -buildVersion "$TARGET_RUNTIME_BUILD"                 -architectureVariant universal                 >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-download.log" 2>&1 || fail_runtime runtime-download
+              ;;
+            1:1)
+              ;;
+            *)
+              fail_runtime runtime-inventory-ambiguous
+              ;;
+          esac
+
+          [[ "$(xcode-select --print-path)" == "$developer_directory" ]] || fail_runtime xcode-selection-changed
+          refresh_runtime_inventory || fail_runtime runtime-inventory-postdownload
+          if ! build_runtime_counts="$(runtime_counts "$build_runtime_identifier" "$WEBEXTENSION_BUILD_RUNTIME_OS" "$WEBEXTENSION_BUILD_RUNTIME_BUILD")"; then
+            fail_runtime build-runtime-final-schema
+          fi
+          read -r build_runtime_count build_runtime_identifier_count <<< "$build_runtime_counts"
+          [[ "$build_runtime_count" == "1" && "$build_runtime_identifier_count" == "1" ]] || fail_runtime build-runtime-final-missing
+          if ! target_runtime_counts="$(runtime_counts "$runtime_identifier" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD")"; then
+            fail_runtime runtime-postdownload-schema
+          fi
+          read -r exact_count identifier_count <<< "$target_runtime_counts"
+          [[ "$exact_count" == "1" && "$identifier_count" == "1" ]] || fail_runtime runtime-pin-missing
+
+          if [[ "$PREPARE_RUNTIME_CACHE" == "1" ]]; then
+            /usr/bin/python3 - 720 xcrun simctl runtime dyld_shared_cache update --all               >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runtime-cache.log" 2>&1 <<'PY' || fail_runtime runtime-cache
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+          try:
+              command_status = process.wait(timeout=int(sys.argv[1]))
+          except subprocess.TimeoutExpired:
+              try:
+                  os.killpg(process.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              try:
+                  process.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              command_status = 124
+          sys.exit(command_status)
+          PY
+          fi
+
+          initial_name="PR216 ${JOB_KEY} initial ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if ! initial_simulator_id="$(xcrun simctl create "$initial_name" "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE" "$runtime_identifier" 2>"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-initial-simulator-create-error.log")"; then
+            fail_runtime initial-simulator-create
+          fi
+          if [[ ! "$initial_simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+            fail_runtime initial-simulator-id
+          fi
+          printf '%s\n' "$initial_simulator_id" >> "$simulator_inventory"
+          initial_destination="platform=iOS Simulator,id=$initial_simulator_id,arch=x86_64"
+          {
+            printf 'INITIAL_SIMULATOR_ID=%s\n' "$initial_simulator_id"
+            printf 'INITIAL_DESTINATION=%s\n' "$initial_destination"
+          } >> "$GITHUB_ENV"
+
+          macos_version="$(sw_vers -productVersion 2>/dev/null || printf unknown)"
+          cat >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt" <<EOF
+          PR216_INTEL_RUNNER_FINGERPRINT macos_version=$macos_version machine=x86_64 rosetta_translated=0 xcode_version=$WEBEXTENSION_XCODE_VERSION xcode_build=$WEBEXTENSION_XCODE_BUILD runtime_ios=$TARGET_RUNTIME_OS runtime_build=$TARGET_RUNTIME_BUILD simulator_arch=x86_64
+          EOF
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=complete operation_class=runtime-preparation elapsed_ms=%s status=passed runtime_ios=%s runtime_build=%s\n'             "$elapsed_ms" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD"
+
+      - name: Bootstrap generated sources
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-bootstrap.log"
+          set +e
+          CI=true ./bootstrap.sh firefox >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 bootstrap failed (error_class=bootstrap-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=bootstrap category=error operation_class=bootstrap elapsed_ms=%s status=failed error_class=bootstrap-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=bootstrap category=complete operation_class=bootstrap elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Resolve Swift packages
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-package-resolve.log"
+          set +e
+          xcodebuild -resolvePackageDependencies             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -onlyUsePackageVersionsFromResolvedFile             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 Swift package resolution failed (error_class=package-resolve-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=package-resolve category=error operation_class=package-resolve elapsed_ms=%s status=failed error_class=package-resolve-exit\n' "$elapsed_ms"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=package-resolve category=complete operation_class=package-resolve elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Verify initial simulator destination
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          destination_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-destinations.log"
+          eligible_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-eligible-destinations.log"
+          set +e
+          xcodebuild -showdestinations             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             >"$destination_log" 2>&1
+          command_status=$?
+          set -e
+          awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null || true
+          if [[ "$command_status" -ne 0 ]] || ! grep -Fq "id:$INITIAL_SIMULATOR_ID" "$eligible_log"; then
+            elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            echo "::error::PR216 initial simulator destination is unavailable (error_class=destination-unavailable)"
+            printf 'PR216_INTEL_COMPARISON stage=destination-verify category=error operation_class=simulator-create elapsed_ms=%s status=failed error_class=destination-unavailable\n' "$elapsed_ms"
+            exit 1
+          fi
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          printf 'PR216_INTEL_COMPARISON stage=destination-verify category=complete operation_class=simulator-create elapsed_ms=%s status=passed\n' "$elapsed_ms"
+
+      - name: Build for testing once
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          started_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-build.log"
+          set +e
+          xcodebuild build-for-testing -quiet             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -configuration "$CONFIGURATION"             -destination "$INITIAL_DESTINATION"             -testPlan FloorpCI             -derivedDataPath "$RUNNER_TEMP/DerivedData"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             -skipMacroValidation             COMPILER_INDEX_STORE_ENABLE=NO             CODE_SIGN_IDENTITY=             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             >"$log_path" 2>&1
+          command_status=$?
+          set -e
+          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          if [[ "$command_status" -ne 0 ]]; then
+            echo "::error::PR216 build-for-testing failed (error_class=build-xcodebuild-exit)"
+            printf 'PR216_INTEL_COMPARISON stage=build category=error operation_class=build elapsed_ms=%s status=failed error_class=build-xcodebuild-exit xcodebuild_status=%s\n'               "$elapsed_ms" "$command_status"
+            exit 1
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=build category=complete operation_class=build elapsed_ms=%s status=passed build_count=1\n' "$elapsed_ms"
+
+      - name: Run comparison arms without retries
+        timeout-minutes: 120
+        run: |
+          set +e
+          set -u -o pipefail
+          overall_status=0
+          results_manifest="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-results.tsv"
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          : > "$results_manifest"
+
+          now_ms() {
+            python3 -c 'import time; print(int(time.time() * 1000))'
+          }
+
+          run_bounded() {
+            local timeout_seconds="$1"
+            local log_path="$2"
+            shift 2
+            /usr/bin/python3 - "$timeout_seconds" "$@" >"$log_path" 2>&1 <<'PY'
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          timeout_seconds = int(sys.argv[1])
+          command = sys.argv[2:]
+          stdout_path = os.environ.get("PR216_BOUND_STDOUT")
+          stderr_path = os.environ.get("PR216_BOUND_STDERR")
+          stdout_handle = open(stdout_path, "wb") if stdout_path else None
+          stderr_handle = open(stderr_path, "wb") if stderr_path else None
+          process = None
+          command_status = 1
+          try:
+              popen_options = {"start_new_session": True}
+              if stdout_handle is not None:
+                  popen_options["stdout"] = stdout_handle
+              if stderr_handle is not None:
+                  popen_options["stderr"] = stderr_handle
+              process = subprocess.Popen(command, **popen_options)
+              try:
+                  command_status = process.wait(timeout=timeout_seconds)
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      process.wait(timeout=10)
+                      command_status = 124
+                  except subprocess.TimeoutExpired:
+                      command_status = 125
+          finally:
+              for handle in (stdout_handle, stderr_handle):
+                  if handle is not None:
+                      handle.close()
+          sys.exit(command_status)
+          PY
+          }
+
+          extract_safe_evidence() {
+            local input_log="$1"
+            local output_file="$2"
+            /usr/bin/python3 - "$input_log" "$output_file" <<'PY'
+          import re
+          import sys
+
+          stages = (
+              "catalog-script-start|catalog-import-extension|catalog-import-config|"
+              "catalog-import-debug|catalog-initial-readiness|catalog-import-reconcile|"
+              "catalog-reconcile-protection|catalog-final-readiness|"
+              "catalog-registered-content-scripts|restore|restore-validate|restore-begin|"
+              "restore-interrupted-reconcile|restore-apply|restore-commit|"
+              "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
+              "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
+              "reconcile-dnr|reconcile-finalize|keepalive-catalog-reconcile-protection|"
+              "keepalive-user-rule-final-restore"
+          )
+          operation_classes = (
+              "restore-validate|restore-begin|restore-interrupted-reconcile|restore-apply|"
+              "restore-commit|restore-commit-reconcile|rollback-request|rollback-reconcile|"
+              "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
+              "reconcile-dnr|reconcile-finalize|restore-unknown|rollback-unknown|unknown"
+          )
+          marker = re.compile(
+              r"FLOORP_UBOL_STARTUP_STAGE stage=(" + stages + r")"
+              r"(?: category=(start|complete|error)(?: operation_class=(" + operation_classes + r"))?)?"
+              r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
+          )
+          counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
+              sys.argv[2], "w", encoding="utf-8"
+          ) as output:
+              for line in source:
+                  match = marker.search(line)
+                  if match:
+                      safe = "FLOORP_UBOL_STARTUP_STAGE stage=" + match.group(1)
+                      if match.group(2) is not None:
+                          safe += " category=" + match.group(2)
+                      if match.group(3) is not None:
+                          safe += " operation_class=" + match.group(3)
+                      safe += " elapsed_ms=" + match.group(4)
+                      if match.group(5) is not None:
+                          safe += " ping_count=" + match.group(5)
+                      output.write(safe + "\n")
+                      continue
+                  counter_match = counter.search(line)
+                  if counter_match:
+                      output.write(counter_match.group(0) + "\n")
+          PY
+          }
+
+          cleanup_simulator() {
+            local simulator_id="$1"
+            local arm="$2"
+            local cleanup_status=0
+            if [[ ! "$simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+              return 1
+            fi
+            run_bounded 60 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-shutdown.log" xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1
+            run_bounded 60 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-delete.log" xcrun simctl delete "$simulator_id" >/dev/null 2>&1
+            delete_status=$?
+            if [[ "$delete_status" -eq 0 ]]; then
+              grep -F -x -v "$simulator_id" "$simulator_inventory" >"$simulator_inventory.next" 2>/dev/null || true
+              mv "$simulator_inventory.next" "$simulator_inventory" 2>/dev/null || true
+            else
+              cleanup_status=1
+            fi
+            return "$cleanup_status"
+          }
+
+          prepare_simulator() {
+            local arm="$1"
+            local use_initial="$2"
+            prepared_simulator_id=""
+            prepared_destination=""
+            if [[ "$use_initial" == "1" ]]; then
+              prepared_simulator_id="$INITIAL_SIMULATOR_ID"
+              prepared_destination="$INITIAL_DESTINATION"
+            else
+              local simulator_name="PR216 ${JOB_KEY} ${arm} ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+              local create_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-create.log"
+              if ! run_bounded 120 "$create_log" xcrun simctl create                 "$simulator_name"                 "$WEBEXTENSION_SIMULATOR_DEVICE_TYPE"                 "com.apple.CoreSimulator.SimRuntime.iOS-${TARGET_RUNTIME_OS//./-}"; then
+                return 1
+              fi
+              prepared_simulator_id="$(grep -E '^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$' "$create_log" 2>/dev/null | head -n 1)"
+              if [[ ! "$prepared_simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+                return 1
+              fi
+              printf '%s\n' "$prepared_simulator_id" >> "$simulator_inventory"
+              prepared_destination="platform=iOS Simulator,id=$prepared_simulator_id,arch=x86_64"
+              local destination_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-destinations.log"
+              local eligible_log="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-eligible-destinations.log"
+              if ! run_bounded 120 "$destination_log" xcodebuild -showdestinations                 -project "$PROJECT_PATH"                 -scheme "$SCHEME"                 -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"                 -disableAutomaticPackageResolution                 -onlyUsePackageVersionsFromResolvedFile; then
+                return 1
+              fi
+              awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null
+              if ! grep -Fq "id:$prepared_simulator_id" "$eligible_log"; then
+                return 1
+              fi
+            fi
+            if ! run_bounded 720 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-simulator-boot.log"               xcrun simctl bootstatus "$prepared_simulator_id" -b; then
+              return 1
+            fi
+            return 0
+          }
+
+          run_test_arm() {
+            local arm="$1"
+            local test_identifier="$2"
+            local opt_in_ubol="$3"
+            local completion_marker="$4"
+            local test_timeout="$5"
+            local use_initial="$6"
+            local started_ms="$(now_ms)"
+            local test_method="${test_identifier##*/}"
+            local log_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}.log"
+            local result_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}.xcresult"
+            local results_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-tests.json"
+            local checker_stdout="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stdout"
+            local checker_stderr="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stderr"
+            local export_error="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export.log"
+            local evidence_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-safe-evidence.txt"
+            local xcodebuild_status_text=na
+            local result_text=unavailable
+            local test_status=infrastructure
+            local error_class=simulator-preparation
+            local marker_count=0
+            local keepalive_marker_count=0
+
+            if prepare_simulator "$arm" "$use_initial"; then
+              local command=(
+                xcodebuild test-without-building
+                -project "$PROJECT_PATH"
+                -scheme "$SCHEME"
+                -configuration "$CONFIGURATION"
+                -destination "$prepared_destination"
+                -testPlan FloorpCI
+                -derivedDataPath "$RUNNER_TEMP/DerivedData"
+                -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+                -disableAutomaticPackageResolution
+                -onlyUsePackageVersionsFromResolvedFile
+                -skipMacroValidation
+                "-only-testing:$test_identifier"
+                -test-timeouts-enabled YES
+                -default-test-execution-time-allowance "$test_timeout"
+                -maximum-test-execution-time-allowance "$test_timeout"
+                -resultBundlePath "$result_path"
+                CODE_SIGN_IDENTITY=
+                CODE_SIGNING_REQUIRED=NO
+                CODE_SIGNING_ALLOWED=NO
+              )
+              if [[ "$opt_in_ubol" == "1" ]]; then
+                run_bounded 1200 "$log_path" env TEST_RUNNER_FLOORP_RUN_UBOL_DNR_DIAGNOSTICS=1 "${command[@]}"
+                xcodebuild_status=$?
+              else
+                run_bounded 1200 "$log_path" "${command[@]}"
+                xcodebuild_status=$?
+              fi
+              xcodebuild_status_text="$xcodebuild_status"
+              error_class=result-missing
+
+              if [[ "$xcodebuild_status" -eq 124 ]]; then
+                error_class=xcodebuild-timeout
+              elif [[ "$xcodebuild_status" -eq 125 ]]; then
+                error_class=xcodebuild-timeout-kill
+              elif [[ -f "$log_path" ]] && grep -Fq "Fatal error: No definition registered for type:" "$log_path"; then
+                error_class=teardown-dependency
+              elif [[ ! -d "$result_path" ]]; then
+                error_class=result-missing
+              elif ! PR216_BOUND_STDOUT="$results_path" PR216_BOUND_STDERR="$export_error" run_bounded 120 "$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export-wrapper.log" xcrun xcresulttool get test-results tests --path "$result_path" --format json; then
+                error_class=result-export
+              elif ! python3 scripts/ci/check-xctest-single-result.py --results "$results_path" --test "${test_identifier}()" >"$checker_stdout" 2>"$checker_stderr"; then
+                error_class=result-checker
+              else
+                result_text="$(cat "$checker_stdout")"
+                if [[ "$result_text" != "Passed" && "$result_text" != "Failed" ]]; then
+                  error_class=result-checker-output
+                elif [[ "$result_text" == "Passed" && "$xcodebuild_status" -eq 0 ]]                   && grep -Fq "${test_method}]' passed" "$log_path"                   && { [[ -z "$completion_marker" ]] || grep -Fq "$completion_marker" "$log_path"; }; then
+                  test_status=passed
+                  error_class=none
+                elif [[ "$result_text" == "Failed" && "$xcodebuild_status" -eq 65 ]]; then
+                  test_status=failed
+                  error_class=test-failed
+                else
+                  test_status=inconsistent
+                  error_class=inconsistent-evidence
+                fi
+              fi
+            fi
+
+            if [[ -f "$log_path" ]]; then
+              extract_safe_evidence "$log_path" "$evidence_path"
+              if [[ -f "$evidence_path" ]]; then
+                cat "$evidence_path"
+                marker_count="$(wc -l < "$evidence_path" | tr -d ' ')"
+                keepalive_marker_count="$(grep -c 'stage=keepalive-' "$evidence_path" 2>/dev/null || true)"
+              fi
+            fi
+            if [[ "$arm" == "arm-b" && "$keepalive_marker_count" == "0" ]]; then
+              if [[ "$test_status" == "passed" ]]; then
+                test_status=evidence-missing
+                error_class=keepalive-evidence-missing
+              elif [[ "$error_class" == "none" ]]; then
+                error_class=keepalive-evidence-missing
+              fi
+            fi
+            if [[ "$test_status" != "passed" ]]; then
+              overall_status=1
+            fi
+            if [[ -n "$prepared_simulator_id" ]]; then
+              if ! cleanup_simulator "$prepared_simulator_id" "$arm"; then
+                overall_status=1
+                if [[ "$error_class" == "none" ]]; then
+                  error_class=simulator-cleanup
+                fi
+              fi
+            fi
+
+            local elapsed_ms=$(( "$(now_ms)" - started_ms ))
+            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
+          }
+
+          if [[ "$COMPARISON_MODE" == "catalog" ]]; then
+            run_test_arm arm-a "$CATALOG_A" 0 "" 720 1
+            run_test_arm arm-b "$CATALOG_B" 0 "" 720 0
+          elif [[ "$COMPARISON_MODE" == "production-host" ]]; then
+            run_test_arm arm-a "$PRODUCTION_A" 0 "" 720 1
+            run_test_arm arm-b "$PRODUCTION_B" 0 "" 720 0
+            run_test_arm release "$RELEASE_ACCEPTANCE" 1 "FLOORP_UBOL_RELEASE_GATE report" 720 0
+          else
+            echo "::error::Unknown PR216 comparison mode"
+            overall_status=1
+          fi
+
+          exit "$overall_status"
+
+      - name: Reject unsafe WebKit lifecycle diagnostics
+        if: always()
+        run: |
+          set -euo pipefail
+          violations=0
+          callback_signature="Completion handler for function call is no longer reach"
+          callback_signature+="able"
+          transition_signature="Invalid"
+          transition_signature+="Transition"
+          open_tab_signature="Error for open new "
+          open_tab_signature+="tab"
+          current_window_signature="Current window for "
+          current_window_signature+="page"
+          tabs_create_signature="Promise rejected: Invalid call to tabs."
+          tabs_create_signature+="create()"
+
+          check_signature() {
+            local log="$1"
+            local signature="$2"
+            local grep_status
+            if grep -Fq -- "$signature" "$log"; then
+              echo "::error::$(basename "$log") contains an unsafe WebKit lifecycle diagnostic"
+              violations=1
+            else
+              grep_status=$?
+              if [[ "$grep_status" -ne 1 ]]; then
+                echo "::error::$(basename "$log") could not be scanned (grep exited $grep_status)"
+                violations=1
+              fi
+            fi
+          }
+
+          for log in "$RUNNER_TEMP"/pr216-intel-${JOB_KEY}-*.log; do
+            [[ -f "$log" ]] || continue
+            check_signature "$log" "$callback_signature"
+            check_signature "$log" "$transition_signature"
+            check_signature "$log" "$open_tab_signature"
+            check_signature "$log" "$current_window_signature"
+            check_signature "$log" "$tabs_create_signature"
+          done
+          exit "$violations"
+
+      - name: Emit bounded comparison evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          fingerprint_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt"
+          if [[ -f "$fingerprint_path" ]]; then
+            cat "$fingerprint_path"
+          else
+            echo 'PR216_INTEL_RUNNER_FINGERPRINT status=unavailable'
+          fi
+          results_manifest="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-results.tsv"
+          total_count=0
+          passed_count=0
+          failed_count=0
+          if [[ -f "$results_manifest" ]]; then
+            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count; do
+              [[ -n "$arm" ]] || continue
+              total_count=$((total_count + 1))
+              if [[ "$status" == "passed" ]]; then
+                passed_count=$((passed_count + 1))
+              else
+                failed_count=$((failed_count + 1))
+              fi
+              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count"
+            done < "$results_manifest"
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=evidence-summary category=complete operation_class=summary elapsed_ms=0 status=complete total_count=%s passed_count=%s not_passed_count=%s\n'             "$total_count" "$passed_count" "$failed_count"
+
+      - name: Remove comparison simulators
+        if: always()
+        run: |
+          set +e
+          set -u -o pipefail
+          cleanup_failures=0
+          cleaned_count=0
+          simulator_inventory="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-simulators.txt"
+          if [[ -f "$simulator_inventory" ]]; then
+            while IFS= read -r simulator_id; do
+              [[ -n "$simulator_id" ]] || continue
+              if [[ ! "$simulator_id" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+                cleanup_failures=$((cleanup_failures + 1))
+                continue
+              fi
+              xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
+              xcrun simctl delete "$simulator_id" >/dev/null 2>&1
+              delete_status=$?
+              if [[ "$delete_status" -ne 0 ]]; then
+                cleanup_failures=$((cleanup_failures + 1))
+              else
+                cleaned_count=$((cleaned_count + 1))
+              fi
+            done < "$simulator_inventory"
+          fi
+          printf 'PR216_INTEL_COMPARISON stage=simulator-cleanup category=complete operation_class=cleanup elapsed_ms=0 status=%s cleaned_count=%s cleanup_failure_count=%s\n'             "$([[ "$cleanup_failures" -eq 0 ]] && printf passed || printf failed)"             "$cleaned_count"             "$cleanup_failures"
+          if [[ "$cleanup_failures" -ne 0 ]]; then
+            exit 1
+          fi

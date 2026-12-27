@@ -1,0 +1,552 @@
+--- a/js/floorp-reconcile.js
++++ b/js/floorp-reconcile.js
+@@ -30,7 +30,118 @@
+ 
+ let reconciliationTail = Promise.resolve();
+ const settingsRestoreLockName = 'floorp.ubol.settings-restore.v1';
++const diagnosticStages = new Set([
++    'restore',
++    'restore-validate',
++    'restore-begin',
++    'restore-interrupted-reconcile',
++    'restore-apply',
++    'restore-commit',
++    'restore-commit-reconcile',
++    'rollback',
++    'rollback-request',
++    'rollback-reconcile',
++    'rollback-readiness',
++    'reconcile-lock',
++    'reconcile-authorize',
++    'reconcile-static',
++    'reconcile-dnr',
++    'reconcile-finalize',
++]);
++const diagnosticCategories = new Set([ 'start', 'complete', 'error' ]);
++const diagnosticOperationClassNames = new Set([
++    'restore-validate',
++    'restore-begin',
++    'restore-interrupted-reconcile',
++    'restore-apply',
++    'restore-commit',
++    'restore-commit-reconcile',
++    'rollback-request',
++    'rollback-reconcile',
++    'rollback-readiness',
++    'reconcile-lock',
++    'reconcile-authorize',
++    'reconcile-static',
++    'reconcile-dnr',
++    'reconcile-finalize',
++    'restore-unknown',
++    'rollback-unknown',
++    'unknown',
++]);
+ 
++function diagnosticNow() {
++    try {
++        const now = globalThis.performance?.now?.();
++        return typeof now === 'number' && Number.isFinite(now) ? now : undefined;
++    } catch {
++        return undefined;
++    }
++}
++
++function diagnosticElapsedMilliseconds(startedAt) {
++    const endedAt = diagnosticNow();
++    if ( typeof startedAt !== 'number' || typeof endedAt !== 'number' ) {
++        return 0;
++    }
++    return Math.max(0, Math.round(endedAt - startedAt));
++}
++
++function diagnosticOperationClassForStage(stage) {
++    if ( stage === 'restore' ) { return 'restore-unknown'; }
++    if ( stage === 'rollback' ) { return 'rollback-unknown'; }
++    return diagnosticOperationClassNames.has(stage) ? stage : 'unknown';
++}
++
++export function floorpProtectionDiagnosticOperationClass(candidate) {
++    return diagnosticOperationClassNames.has(candidate) ? candidate : 'unknown';
++}
++
++function markFloorpProtectionDiagnostic(stage, category, startedAt, operationClass) {
++    if ( diagnosticStages.has(stage) === false ) { return; }
++    if ( diagnosticCategories.has(category) === false ) { return; }
++    const payload = {
++        stage,
++        category,
++        elapsedMilliseconds: diagnosticElapsedMilliseconds(startedAt),
++    };
++    if ( category === 'error' ) {
++        payload.operationClass = diagnosticOperationClassNames.has(operationClass)
++            ? operationClass
++            : 'unknown';
++    }
++    try {
++        const handler = globalThis.webkit?.messageHandlers?.floorpUBOLStartupStage;
++        if ( typeof handler?.postMessage !== 'function' ) { return; }
++        handler.postMessage(payload);
++    } catch {
++    }
++}
++
++export async function measureFloorpProtectionDiagnostic(
++    stage,
++    operation,
++    diagnosticContext
++) {
++    const startedAt = diagnosticNow();
++    markFloorpProtectionDiagnostic(stage, 'start', startedAt);
++    try {
++        const result = await operation();
++        markFloorpProtectionDiagnostic(stage, 'complete', startedAt);
++        return result;
++    } catch(reason) {
++        const operationClass = diagnosticOperationClassForStage(stage);
++        if (
++            diagnosticContext !== null &&
++            typeof diagnosticContext === 'object' &&
++            diagnosticContext.operationClass === undefined
++        ) {
++            diagnosticContext.operationClass = operationClass;
++        }
++        markFloorpProtectionDiagnostic(stage, 'error', startedAt, operationClass);
++        throw reason;
++    }
++}
++
+ function withSettingsRestoreLock(operation) {
+     const lockManager = globalThis.navigator?.locks;
+     if ( typeof lockManager?.request !== 'function' ) {
+@@ -47,56 +158,66 @@
+ }
+ 
+ async function reconcileProtectionNow(options = {}) {
+-    const authorization = assertSuccessfulMessageResponse(await runtime.sendMessage({
+-        what: 'floorpAuthorizeForegroundReconciliation',
+-        settingsRestoreId: options.settingsRestoreId,
+-    }));
+-    if ( authorization?.authorized !== true ) {
+-        throw new Error('Foreground reconciliation was not authorized');
+-    }
+-    await loadRulesetConfig();
++    await measureFloorpProtectionDiagnostic('reconcile-authorize', async () => {
++        const authorization = assertSuccessfulMessageResponse(await runtime.sendMessage({
++            what: 'floorpAuthorizeForegroundReconciliation',
++            settingsRestoreId: options.settingsRestoreId,
++        }));
++        if ( authorization?.authorized !== true ) {
++            throw new Error('Foreground reconciliation was not authorized');
++        }
++    });
+     const version = runtime.getManifest().version;
+-    if ( rulesetConfig.version !== version ) {
+-        rulesetConfig.version = version;
+-        await patchDefaultRulesets();
+-    }
+-    if ( Array.isArray(options.enabledRulesets) ) {
+-        rulesetConfig.enabledRulesets = options.enabledRulesets.slice();
+-    }
++    await measureFloorpProtectionDiagnostic('reconcile-static', async () => {
++        await loadRulesetConfig();
++        if ( rulesetConfig.version !== version ) {
++            rulesetConfig.version = version;
++            await patchDefaultRulesets();
++        }
++        if ( Array.isArray(options.enabledRulesets) ) {
++            rulesetConfig.enabledRulesets = options.enabledRulesets.slice();
++        }
+ 
+-    // Durable intent is committed before the WebKit static DNR mutation. If
+-    // this page is evicted at any later await, the next foreground probe sees
+-    // the same target and resumes the idempotent reconciliation.
+-    await saveRulesetConfig();
+-    const result = await enableRulesets(
+-        rulesetConfig.enabledRulesets,
+-        true,
+-        true
+-    );
+-    if ( result.error ) { throw new Error(result.error); }
+-    if ( result.foregroundReconciliationRequired ) {
+-        throw new Error('Foreground static ruleset reconciliation did not run');
+-    }
+-    if ( Array.isArray(result.enabledRulesets) === false ) {
+-        throw new Error('Enabled static ruleset readback was unavailable');
+-    }
+-    rulesetConfig.enabledRulesets = result.enabledRulesets;
+-    await saveRulesetConfig();
+-    if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false ) {
+-        throw new Error('Foreground static ruleset readback mismatch');
+-    }
++        // Durable intent is committed before the WebKit static DNR mutation. If
++        // this page is evicted at any later await, the next foreground probe sees
++        // the same target and resumes the idempotent reconciliation.
++        await saveRulesetConfig();
++    });
++    await measureFloorpProtectionDiagnostic('reconcile-dnr', async () => {
++        const result = await enableRulesets(
++            rulesetConfig.enabledRulesets,
++            true,
++            true
++        );
++        if ( result.error ) { throw new Error(result.error); }
++        if ( result.foregroundReconciliationRequired ) {
++            throw new Error('Foreground static ruleset reconciliation did not run');
++        }
++        if ( Array.isArray(result.enabledRulesets) === false ) {
++            throw new Error('Enabled static ruleset readback was unavailable');
++        }
++        rulesetConfig.enabledRulesets = result.enabledRulesets;
++        await saveRulesetConfig();
++        if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false ) {
++            throw new Error('Foreground static ruleset readback mismatch');
++        }
++        return result;
++    });
+ 
+-    const finalized = assertSuccessfulMessageResponse(
+-        await runtime.sendMessage({
+-            what: 'floorpFinalizeForegroundReconciliation',
+-            settingsRestoreId: options.settingsRestoreId,
+-        })
+-    );
+-    if ( finalized?.ready !== true ) {
+-        throw new Error(
+-            finalized?.error || 'Background protection reconciliation failed'
++    const finalized = await measureFloorpProtectionDiagnostic('reconcile-finalize', async () => {
++        const finalized = assertSuccessfulMessageResponse(
++            await runtime.sendMessage({
++                what: 'floorpFinalizeForegroundReconciliation',
++                settingsRestoreId: options.settingsRestoreId,
++            })
+         );
+-    }
++        if ( finalized?.ready !== true ) {
++            throw new Error(
++                finalized?.error || 'Background protection reconciliation failed'
++            );
++        }
++        return finalized;
++    });
+     return {
+         ready: true,
+         version,
+@@ -106,12 +227,37 @@
+     };
+ }
+ 
++async function reconcileProtectionWithLock(options, lockStartedAt) {
++    let lockAcquired = false;
++    try {
++        return await withSettingsRestoreLock(( ) => {
++            lockAcquired = true;
++            markFloorpProtectionDiagnostic(
++                'reconcile-lock',
++                'complete',
++                lockStartedAt
++            );
++            return reconcileProtectionNow(options);
++        });
++    } catch(reason) {
++        if ( lockAcquired === false ) {
++            markFloorpProtectionDiagnostic(
++                'reconcile-lock',
++                'error',
++                lockStartedAt,
++                'reconcile-lock'
++            );
++        }
++        throw reason;
++    }
++}
++
+ export function reconcileProtection(options = {}) {
++    const lockStartedAt = diagnosticNow();
++    markFloorpProtectionDiagnostic('reconcile-lock', 'start', lockStartedAt);
+     const operation = reconciliationTail
+         .catch(( ) => undefined)
+-        .then(( ) => withSettingsRestoreLock(
+-            ( ) => reconcileProtectionNow(options)
+-        ));
++        .then(( ) => reconcileProtectionWithLock(options, lockStartedAt));
+     reconciliationTail = operation.catch(( ) => undefined);
+     return operation.catch(reason => ({
+         ready: false,
+--- a/js/backup-restore.js
++++ b/js/backup-restore.js
+@@ -24,7 +24,11 @@
+ } from './imported-lists.js';
+ 
+ import { localRead, runtime, sendMessage } from './ext.js';
+-import { reconcileProtection } from './floorp-reconcile.js';
++import {
++    floorpProtectionDiagnosticOperationClass,
++    measureFloorpProtectionDiagnostic,
++    reconcileProtection,
++} from './floorp-reconcile.js';
+ 
+ /******************************************************************************/
+ 
+@@ -207,107 +211,172 @@
+ /******************************************************************************/
+ 
+ export async function restoreFromObject(targetConfig) {
+-    // Validate without opening a journal or mutating storage/DNR. The message
+-    // remains tracked by ext.sendMessage so a rejected import is surfaced by
+-    // the first options-page close handshake.
+-    await sendMessage({
+-        what: 'validateSettingsRestore',
+-        targetConfig,
+-    });
+-    let transaction = await sendMessage({ what: 'beginSettingsRestore' });
+-    if ( transaction?.foregroundReconciliationRequired === true ) {
+-        const reconciliation = await reconcileProtection({
+-            settingsRestoreId: transaction.settingsRestoreId,
++    const restoreDiagnostic = {};
++    const measureRestore = (stage, operation) =>
++        measureFloorpProtectionDiagnostic(stage, operation, restoreDiagnostic);
++    return measureRestore('restore', async () => {
++        // Validate without opening a journal or mutating storage/DNR. The message
++        // remains tracked by ext.sendMessage so a rejected import is surfaced by
++        // the first options-page close handshake.
++        await measureRestore('restore-validate', async () => {
++            await sendMessage({
++                what: 'validateSettingsRestore',
++                targetConfig,
++            });
+         });
+-        if ( reconciliation.ready !== true ) {
+-            throw new Error(
+-                reconciliation.error ||
+-                'Interrupted settings rollback did not reconcile'
+-            );
+-        }
+-        transaction = await sendMessage({ what: 'beginSettingsRestore' });
+-    }
+-    if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
+-        throw new Error('Settings restore transaction response was invalid');
+-    }
+-    try {
+-        const enabledRulesets = await applyFromObject(
+-            targetConfig,
+-            transaction.id
+-        );
+-        let commit = await sendMessage({
+-            what: 'commitSettingsRestore',
+-            id: transaction.id,
+-            settingsRestoreId: transaction.id,
+-            enabledRulesets,
++        let transaction;
++        await measureRestore('restore-begin', async () => {
++            transaction = await sendMessage({ what: 'beginSettingsRestore' });
++            if ( transaction?.foregroundReconciliationRequired === true ) { return; }
++            if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
++                throw new Error('Settings restore transaction response was invalid');
++            }
+         });
+-        if ( commit?.foregroundReconciliationRequired === true ) {
+-            const reconciliation = await reconcileProtection({
+-                settingsRestoreId: commit.settingsRestoreId,
++        if ( transaction?.foregroundReconciliationRequired === true ) {
++            await measureRestore(
++                'restore-interrupted-reconcile',
++                async () => {
++                    const reconciliation = await reconcileProtection({
++                        settingsRestoreId: transaction.settingsRestoreId,
++                    });
++                    if ( reconciliation.ready !== true ) {
++                        throw new Error(
++                            reconciliation.error ||
++                            'Interrupted settings rollback did not reconcile'
++                        );
++                    }
++                }
++            );
++            await measureRestore('restore-begin', async () => {
++                transaction = await sendMessage({ what: 'beginSettingsRestore' });
++                if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
++                    throw new Error('Settings restore transaction response was invalid');
++                }
+             });
+-            if ( reconciliation.ready !== true ) {
+-                throw new Error(
+-                    reconciliation.error ||
+-                    'Foreground settings restore did not reconcile'
+-                );
+-            }
+-            commit = reconciliation.committed === true
+-                ? { committed: true }
+-                : await sendMessage({
++        }
++        try {
++            const enabledRulesets = await measureRestore(
++                'restore-apply',
++                async () => {
++                    const enabledRulesets = await applyFromObject(
++                        targetConfig,
++                        transaction.id
++                    );
++                    return enabledRulesets;
++                }
++            );
++            let commit;
++            await measureRestore('restore-commit', async () => {
++                commit = await sendMessage({
+                     what: 'commitSettingsRestore',
+                     id: transaction.id,
+                     settingsRestoreId: transaction.id,
+                     enabledRulesets,
+                 });
+-        }
+-        if ( commit?.committed !== true ) {
+-            throw new Error('Settings restore commit response was invalid');
+-        }
+-    } catch(reason) {
+-        try {
+-            let rollback = await sendMessage({
+-                what: 'rollbackSettingsRestore',
+-                id: transaction.id,
+-                settingsRestoreId: transaction.id,
+-            });
+-            if ( rollback?.foregroundReconciliationRequired === true ) {
+-                const reconciliation = await reconcileProtection({
+-                    settingsRestoreId: rollback.settingsRestoreId,
+-                });
+-                if ( reconciliation.ready !== true ) {
+-                    throw new Error(
+-                        reconciliation.error ||
+-                        'Foreground settings rollback did not reconcile'
++                if ( commit?.foregroundReconciliationRequired === true ) {
++                    const reconciliation = await measureRestore(
++                        'restore-commit-reconcile',
++                        async () => {
++                            const reconciliation = await reconcileProtection({
++                                settingsRestoreId: commit.settingsRestoreId,
++                            });
++                            if ( reconciliation.ready !== true ) {
++                                throw new Error(
++                                    reconciliation.error ||
++                                    'Foreground settings restore did not reconcile'
++                                );
++                            }
++                            return reconciliation;
++                        }
+                     );
++                    commit = reconciliation.committed === true
++                        ? { committed: true }
++                        : await sendMessage({
++                            what: 'commitSettingsRestore',
++                            id: transaction.id,
++                            settingsRestoreId: transaction.id,
++                            enabledRulesets,
++                        });
+                 }
+-                // The finalizer auto-completes a rollingBack journal. Only
+-                // resend when it reports that no rollback was completed; the
+-                // same ID then preserves the transaction boundary.
+-                if ( reconciliation.rolledBack === true ) {
+-                    rollback = { rolledBack: true };
+-                } else {
+-                    rollback = await sendMessage({
+-                        what: 'rollbackSettingsRestore',
+-                        id: transaction.id,
+-                        settingsRestoreId: transaction.id,
+-                    });
++                if ( commit?.committed !== true ) {
++                    throw new Error('Settings restore commit response was invalid');
+                 }
+-            }
+-            if ( rollback?.rolledBack !== true ) {
+-                throw new Error('Settings rollback response was invalid');
+-            }
+-            const readiness = await sendMessage({ what: 'floorpReadiness' });
+-            if ( readiness?.ready !== true ) {
+-                throw new Error(
+-                    readiness?.error || 'Settings rollback did not become ready'
++            });
++        } catch(reason) {
++            const rollbackDiagnostic = {};
++            const measureRollback = (stage, operation) =>
++                measureFloorpProtectionDiagnostic(stage, operation, rollbackDiagnostic);
++            try {
++                await measureRollback('rollback', async () => {
++                    let rollback;
++                    await measureRollback('rollback-request', async () => {
++                        rollback = await sendMessage({
++                            what: 'rollbackSettingsRestore',
++                            id: transaction.id,
++                            settingsRestoreId: transaction.id,
++                        });
++                    });
++                    if ( rollback?.foregroundReconciliationRequired === true ) {
++                        const reconciliation = await measureRollback(
++                            'rollback-reconcile',
++                            async () => {
++                                const reconciliation = await reconcileProtection({
++                                    settingsRestoreId: rollback.settingsRestoreId,
++                                });
++                                if ( reconciliation.ready !== true ) {
++                                    throw new Error(
++                                        reconciliation.error ||
++                                        'Foreground settings rollback did not reconcile'
++                                    );
++                                }
++                                return reconciliation;
++                            }
++                        );
++                        // The finalizer auto-completes a rollingBack journal. Only
++                        // resend when it reports that no rollback was completed; the
++                        // same ID then preserves the transaction boundary.
++                        if ( reconciliation.rolledBack === true ) {
++                            rollback = { rolledBack: true };
++                        } else {
++                            await measureRollback('rollback-request', async () => {
++                                rollback = await sendMessage({
++                                    what: 'rollbackSettingsRestore',
++                                    id: transaction.id,
++                                    settingsRestoreId: transaction.id,
++                                });
++                            });
++                        }
++                    }
++                    if ( rollback?.rolledBack !== true ) {
++                        throw new Error('Settings rollback response was invalid');
++                    }
++                    await measureRollback('rollback-readiness', async () => {
++                        const readiness = await sendMessage({ what: 'floorpReadiness' });
++                        if ( readiness?.ready !== true ) {
++                            throw new Error(
++                                readiness?.error || 'Settings rollback did not become ready'
++                            );
++                        }
++                    });
++                });
++            } catch(rollbackReason) {
++                const restoreOperationClass = floorpProtectionDiagnosticOperationClass(
++                    restoreDiagnostic.operationClass
+                 );
++                const rollbackOperationClass = floorpProtectionDiagnosticOperationClass(
++                    rollbackDiagnostic.operationClass
++                );
++                throw new AggregateError(
++                    [ reason, rollbackReason ],
++                    'Settings restore and rollback both failed '
++                        + '(restore_operation='
++                        + restoreOperationClass
++                        + ', rollback_operation='
++                        + rollbackOperationClass
++                        + ')'
++                );
+             }
+-        } catch(rollbackReason) {
+-            throw new AggregateError(
+-                [ reason, rollbackReason ],
+-                'Settings restore and rollback both failed'
+-            );
++            throw reason;
+         }
+-        throw reason;
+-    }
++    });
+ }

@@ -25,6 +25,52 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
         "catalog-reconcile-protection",
         "catalog-final-readiness",
         "catalog-registered-content-scripts",
+        "restore",
+        "restore-validate",
+        "restore-begin",
+        "restore-interrupted-reconcile",
+        "restore-apply",
+        "restore-commit",
+        "restore-commit-reconcile",
+        "rollback",
+        "rollback-request",
+        "rollback-reconcile",
+        "rollback-readiness",
+        "reconcile-lock",
+        "reconcile-authorize",
+        "reconcile-static",
+        "reconcile-dnr",
+        "reconcile-finalize",
+        "keepalive-catalog-reconcile-protection",
+        "keepalive-user-rule-final-restore",
+    ]
+    private static let allowedCategories: Set<String> = [
+        "start",
+        "complete",
+        "error",
+    ]
+    private static let allowedOperationClasses: Set<String> = [
+        "restore-validate",
+        "restore-begin",
+        "restore-interrupted-reconcile",
+        "restore-apply",
+        "restore-commit",
+        "restore-commit-reconcile",
+        "rollback-request",
+        "rollback-reconcile",
+        "rollback-readiness",
+        "reconcile-lock",
+        "reconcile-authorize",
+        "reconcile-static",
+        "reconcile-dnr",
+        "reconcile-finalize",
+        "restore-unknown",
+        "rollback-unknown",
+        "unknown",
+    ]
+    private static let keepaliveElapsedLimitsMilliseconds: [String: Int64] = [
+        "keepalive-catalog-reconcile-protection": 210_000,
+        "keepalive-user-rule-final-restore": 75_000,
     ]
 
     static func validatedLogLine(body: Any) -> String? {
@@ -35,8 +81,51 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
               elapsed.int64Value >= 0 else {
             return nil
         }
-        return "FLOORP_UBOL_STARTUP_STAGE stage=\(stage) "
-            + "elapsed_ms=\(elapsed.uint64Value)"
+        let category = body["category"] as? String
+        let operationClass = body["operationClass"] as? String
+        let keepaliveElapsedLimit = keepaliveElapsedLimitsMilliseconds[stage]
+        if keepaliveElapsedLimit == nil, body["pingCount"] != nil {
+            return nil
+        }
+        var operationClassField = ""
+        var pingCountField = ""
+        if let keepaliveElapsedLimit {
+            guard let category, allowedCategories.contains(category),
+                  operationClass == nil,
+                  elapsed.int64Value <= keepaliveElapsedLimit,
+                  elapsed.doubleValue.isFinite,
+                  elapsed.doubleValue.rounded() == elapsed.doubleValue,
+                  let pingCount = body["pingCount"] as? NSNumber,
+                  pingCount.doubleValue.isFinite,
+                  pingCount.doubleValue.rounded() == pingCount.doubleValue,
+                  pingCount.intValue >= 0,
+                  pingCount.intValue <= 99 else {
+                return nil
+            }
+            pingCountField = " ping_count=\(pingCount.intValue)"
+        } else if stage.hasPrefix("catalog-") {
+            if let category, !allowedCategories.contains(category) {
+                return nil
+            }
+            if operationClass != nil {
+                return nil
+            }
+        } else {
+            guard let category, allowedCategories.contains(category) else {
+                return nil
+            }
+            if category == "error" {
+                guard let operationClass, allowedOperationClasses.contains(operationClass) else {
+                    return nil
+                }
+                operationClassField = " operation_class=\(operationClass)"
+            } else if operationClass != nil {
+                return nil
+            }
+        }
+        let categoryField = category.map { " category=\($0)" } ?? ""
+        return "FLOORP_UBOL_STARTUP_STAGE stage=\(stage)\(categoryField)\(operationClassField) "
+            + "elapsed_ms=\(elapsed.uint64Value)\(pingCountField)"
     }
 
     func userContentController(
@@ -221,6 +310,51 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             ]),
             "FLOORP_UBOL_STARTUP_STAGE stage=catalog-initial-readiness elapsed_ms=1234"
         )
+        XCTAssertEqual(
+            FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": "reconcile-dnr",
+                "category": "error",
+                "operationClass": "reconcile-dnr",
+                "elapsedMilliseconds": NSNumber(value: 1234),
+                "message": "secret-not-logged",
+                "url": "https://example.invalid/",
+            ]),
+            "FLOORP_UBOL_STARTUP_STAGE stage=reconcile-dnr category=error operation_class=reconcile-dnr elapsed_ms=1234"
+        )
+        XCTAssertEqual(
+            FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "elapsedMilliseconds": NSNumber(value: 10_000),
+                "pingCount": NSNumber(value: 1),
+                "message": "secret-not-logged",
+                "url": "https://example.invalid/",
+            ]),
+            "FLOORP_UBOL_STARTUP_STAGE stage=keepalive-catalog-reconcile-protection "
+                + "category=start elapsed_ms=10000 ping_count=1"
+        )
+        assertKeepaliveStageValidationEnforcesFixedBounds()
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "reconcile-dnr",
+            "category": "secret-not-logged",
+            "operationClass": "reconcile-dnr",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "reconcile-dnr",
+            "category": "error",
+            "operationClass": "secret-not-logged",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "reconcile-dnr",
+            "category": "error",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "reconcile-dnr",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
         XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
             "stage": "https://example.invalid/",
             "elapsedMilliseconds": NSNumber(value: 1234),
@@ -6803,8 +6937,22 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         await source.close()
     }
 
-    // swiftlint:disable:next function_body_length
     func testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI() async throws {
+        try await runBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI(
+            keepaliveComparisonEnabled: false
+        )
+    }
+
+    func testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUIKeepaliveComparison() async throws {
+        try await runBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI(
+            keepaliveComparisonEnabled: true
+        )
+    }
+
+    // swiftlint:disable:next function_body_length
+    private func runBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI(
+        keepaliveComparisonEnabled: Bool
+    ) async throws {
         let item = FloorpNativeWebExtensionCatalog.uBlockOriginLite
         let errorDiagnostics: ([any Error]) -> String = { errors in
             let details = errors.enumerated().map { index, error in
@@ -6998,10 +7146,78 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     const options = typeof initialReadiness.settingsRestoreId === 'string'
                         ? { settingsRestoreId: initialReadiness.settingsRestoreId }
                         : {};
-                    reconciliation = checkedReadiness(
-                        await module.reconcileProtection(options),
-                        true
+                    // EXPERIMENTAL (opt-in lifetime-control candidate, A/B arm B):
+                    // incoming runtime events restart the nonpersistent-background
+                    // idle timer. The timer is strictly scoped to the
+                    // reconcileProtection wait, self-terminates at a monotonic
+                    // deadline below the host cap, never overlaps in-flight sends,
+                    // and is disarmed on resolve or rejection.
+                    const floorpKeepaliveDeadline = floorpStartupStartedAt + 210000;
+                    let floorpKeepaliveHalted = false;
+                    let floorpKeepaliveInFlight = false;
+                    let floorpKeepalivePingCount = 0;
+                    let floorpReadinessKeepaliveTimer = null;
+                    let floorpKeepaliveStopTimeout = null;
+                    const floorpKeepaliveElapsed = () => Math.max(
+                        0,
+                        Math.min(
+                            210000,
+                            Math.round(performance.now() - floorpStartupStartedAt)
+                        )
                     );
+                    const floorpPostKeepaliveEvidence = (category) => {
+                        if ( floorpKeepaliveComparisonEnabled !== true ) { return; }
+                        try {
+                            window.webkit?.messageHandlers?.floorpUBOLStartupStage?.postMessage({
+                                stage: 'keepalive-catalog-reconcile-protection',
+                                category,
+                                elapsedMilliseconds: floorpKeepaliveElapsed(),
+                                pingCount: floorpKeepalivePingCount,
+                            });
+                        } catch {}
+                    };
+                    const floorpDisarmKeepalive = () => {
+                        floorpKeepaliveHalted = true;
+                        if ( floorpReadinessKeepaliveTimer !== null ) {
+                            clearInterval(floorpReadinessKeepaliveTimer);
+                        }
+                        if ( floorpKeepaliveStopTimeout !== null ) {
+                            clearTimeout(floorpKeepaliveStopTimeout);
+                        }
+                        floorpPostKeepaliveEvidence('complete');
+                    };
+                    if ( floorpKeepaliveComparisonEnabled === true ) {
+                        floorpReadinessKeepaliveTimer = setInterval(() => {
+                            if ( floorpKeepaliveHalted ||
+                                 performance.now() >= floorpKeepaliveDeadline ) {
+                                clearInterval(floorpReadinessKeepaliveTimer);
+                                return;
+                            }
+                            if ( floorpKeepaliveInFlight ) { return; }
+                            floorpKeepaliveInFlight = true;
+                            try {
+                                browser.runtime.sendMessage({ what: 'floorp:keepalive' })
+                                    .catch(() => {})
+                                    .finally(() => { floorpKeepaliveInFlight = false; });
+                                floorpKeepalivePingCount += 1;
+                                floorpPostKeepaliveEvidence('start');
+                            } catch {
+                                floorpKeepaliveInFlight = false;
+                            }
+                        }, 10000);
+                        floorpKeepaliveStopTimeout = setTimeout(() => {
+                            floorpKeepaliveHalted = true;
+                            clearInterval(floorpReadinessKeepaliveTimer);
+                        }, Math.max(0, floorpKeepaliveDeadline - performance.now()));
+                    }
+                    try {
+                        reconciliation = checkedReadiness(
+                            await module.reconcileProtection(options),
+                            true
+                        );
+                    } finally {
+                        floorpDisarmKeepalive();
+                    }
                     floorpMarkStartupStage('catalog-reconcile-protection');
                     readiness = await browser.runtime.sendMessage({ what: 'floorpReadiness' });
                 }
@@ -7026,7 +7242,10 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     reconciliationRequired,
                 };
                 """,
-                arguments: ["expectedVersion": item.expectedVersion],
+                arguments: [
+                    "expectedVersion": item.expectedVersion,
+                    "floorpKeepaliveComparisonEnabled": keepaliveComparisonEnabled,
+                ],
                 contentWorld: .page,
                 timeoutNanoseconds: backgroundReadinessTimeout
                 ) as? [String: Any]
@@ -7709,8 +7928,22 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
     }
 
-    // swiftlint:disable:next function_body_length
     func testBundledUBOLBlocksProductionHostTabsAndRendersDashboard() async throws {
+        try await runBundledUBOLBlocksProductionHostTabsAndRendersDashboard(
+            keepaliveComparisonEnabled: false
+        )
+    }
+
+    func testBundledUBOLBlocksProductionHostTabsAndRendersDashboardKeepaliveComparison() async throws {
+        try await runBundledUBOLBlocksProductionHostTabsAndRendersDashboard(
+            keepaliveComparisonEnabled: true
+        )
+    }
+
+    // swiftlint:disable:next function_body_length
+    private func runBundledUBOLBlocksProductionHostTabsAndRendersDashboard(
+        keepaliveComparisonEnabled: Bool
+    ) async throws {
         // This end-to-end case exercises both privacy realms and every options
         // mutation path. Its measured runtime exceeds the one-minute CI default.
         executionTimeAllowance = 720
@@ -7859,6 +8092,24 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         let optionsWebView = try XCTUnwrap(
             optionsPage.view.subviews.first { $0 is WKWebView } as? WKWebView
         )
+        let startupStageMessageHandler = FloorpUBOLStartupStageScriptMessageHandler()
+        let extensionUserContentController = optionsWebView.configuration.userContentController
+        extensionUserContentController.removeScriptMessageHandler(
+            forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+            contentWorld: .page
+        )
+        extensionUserContentController.add(
+            startupStageMessageHandler,
+            contentWorld: .page,
+            name: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName
+        )
+        defer {
+            extensionUserContentController.removeScriptMessageHandler(
+                forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+                contentWorld: .page
+            )
+            _ = startupStageMessageHandler
+        }
         // Do not let the first tracked JavaScript probe race the initial
         // navigation-policy callback. While a native callback is in flight,
         // the production page correctly refuses document replacement; probing
@@ -8334,6 +8585,15 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             )
             let restored = try await optionsWebView.floorpCallAsyncJavaScript(
                 """
+                // EXPERIMENTAL (opt-in lifetime-control candidate, A/B arm B):
+                // the monotonic keepalive deadline is anchored here, at the
+                // first line of this probe, before the document guard and the
+                // dynamic import, so a delayed import consumes the same fixed
+                // 75s window (strictly below the 90s host timeout) instead of
+                // extending it. No ping is ever sent after expiry: every tick
+                // re-checks this deadline monotonically before dispatch.
+                const floorpRestoreKeepaliveStartedAt = performance.now();
+                const floorpRestoreKeepaliveDeadline = floorpRestoreKeepaliveStartedAt + 75000;
                 if (
                     document.documentElement.dataset.floorpUserRuleProbe !==
                     documentToken
@@ -8343,7 +8603,72 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 const backup = await import(browser.runtime.getURL('js/backup-restore.js'));
                 const journalKey = 'floorp.settingsRestoreJournal.v1';
                 const userRuleBase = 9000000;
-                await backup.restoreFromObject(snapshot);
+                // Scoped tightly around only this final restore await: the
+                // in-flight guard prevents overlap, the colon-namespaced message
+                // is ignored by the uBOL listener before mutation queues and
+                // locks, and finally plus an independent timeout disarm it.
+                let floorpRestoreKeepaliveHalted = false;
+                let floorpRestoreKeepaliveInFlight = false;
+                let floorpRestoreKeepaliveTicks = 0;
+                let floorpRestoreKeepaliveTimer = null;
+                let floorpRestoreKeepaliveStopTimeout = null;
+                const floorpRestoreKeepaliveElapsed = () => Math.max(
+                    0,
+                    Math.min(
+                        75000,
+                        Math.round(performance.now() - floorpRestoreKeepaliveStartedAt)
+                    )
+                );
+                const floorpPostRestoreKeepaliveEvidence = (category) => {
+                    if ( floorpKeepaliveComparisonEnabled !== true ) { return; }
+                    try {
+                        window.webkit?.messageHandlers?.floorpUBOLStartupStage?.postMessage({
+                            stage: 'keepalive-user-rule-final-restore',
+                            category,
+                            elapsedMilliseconds: floorpRestoreKeepaliveElapsed(),
+                            pingCount: floorpRestoreKeepaliveTicks,
+                        });
+                    } catch {}
+                };
+                const floorpDisarmRestoreKeepalive = () => {
+                    floorpRestoreKeepaliveHalted = true;
+                    if ( floorpRestoreKeepaliveTimer !== null ) {
+                        clearInterval(floorpRestoreKeepaliveTimer);
+                    }
+                    if ( floorpRestoreKeepaliveStopTimeout !== null ) {
+                        clearTimeout(floorpRestoreKeepaliveStopTimeout);
+                    }
+                    floorpPostRestoreKeepaliveEvidence('complete');
+                };
+                if ( floorpKeepaliveComparisonEnabled === true ) {
+                    floorpRestoreKeepaliveTimer = setInterval(() => {
+                        if ( floorpRestoreKeepaliveHalted ||
+                             performance.now() >= floorpRestoreKeepaliveDeadline ) {
+                            clearInterval(floorpRestoreKeepaliveTimer);
+                            return;
+                        }
+                        if ( floorpRestoreKeepaliveInFlight ) { return; }
+                        floorpRestoreKeepaliveInFlight = true;
+                        try {
+                            browser.runtime.sendMessage({ what: 'floorp:keepalive' })
+                                .catch(() => {})
+                                .finally(() => { floorpRestoreKeepaliveInFlight = false; });
+                            floorpRestoreKeepaliveTicks += 1;
+                            floorpPostRestoreKeepaliveEvidence('start');
+                        } catch {
+                            floorpRestoreKeepaliveInFlight = false;
+                        }
+                    }, 10000);
+                    floorpRestoreKeepaliveStopTimeout = setTimeout(() => {
+                        floorpRestoreKeepaliveHalted = true;
+                        clearInterval(floorpRestoreKeepaliveTimer);
+                    }, Math.max(0, floorpRestoreKeepaliveDeadline - performance.now()));
+                }
+                try {
+                    await backup.restoreFromObject(snapshot);
+                } finally {
+                    floorpDisarmRestoreKeepalive();
+                }
                 const finalStorage = await browser.storage.local.get([
                     'userDnrRules',
                     journalKey,
@@ -8366,6 +8691,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                         JSON.stringify(finalRules) === JSON.stringify(originalRules),
                     finalHasJournal: finalStorage[journalKey] !== undefined,
                     readiness,
+                    floorpRestoreKeepaliveTicks,
                 };
                 """,
                 arguments: [
@@ -8373,11 +8699,19 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     "snapshot": snapshot,
                     "originalStorage": originalStorage,
                     "originalRules": originalRules,
+                    "floorpKeepaliveComparisonEnabled": keepaliveComparisonEnabled,
                 ],
                 contentWorld: .page,
                 timeoutNanoseconds: 90_000_000_000
             ) as? [String: Any]
             let restoredState = try XCTUnwrap(restored)
+            if keepaliveComparisonEnabled {
+                let restoreKeepaliveTicks =
+                    (restoredState["floorpRestoreKeepaliveTicks"] as? NSNumber)?.intValue ?? -1
+                print(
+                    "FLOORP_RESTORE_KEEPALIVE_TICKS=\(max(-1, min(restoreKeepaliveTicks, 99)))"
+                )
+            }
             floorpNativeWebExtensionStageEnd(
                 "production-host",
                 "user-rule-final-restore",
@@ -10958,6 +11292,67 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             url: URL(fileURLWithPath: directory, isDirectory: true)
                 .appendingPathComponent("registry-v2.json")
         )
+    }
+
+    private func assertKeepaliveStageValidationEnforcesFixedBounds() {
+        XCTAssertEqual(
+            FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": "keepalive-user-rule-final-restore",
+                "category": "complete",
+                "elapsedMilliseconds": NSNumber(value: 75_000),
+                "pingCount": NSNumber(value: 7),
+            ]),
+            "FLOORP_UBOL_STARTUP_STAGE stage=keepalive-user-rule-final-restore "
+                + "category=complete elapsed_ms=75000 ping_count=7"
+        )
+        let invalidKeepaliveBodies: [[String: Any]] = [
+            [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "elapsedMilliseconds": NSNumber(value: 10_000),
+            ],
+            [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "elapsedMilliseconds": NSNumber(value: 10_000),
+                "pingCount": NSNumber(value: 100),
+            ],
+            [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "elapsedMilliseconds": NSNumber(value: 210_001),
+                "pingCount": NSNumber(value: 1),
+            ],
+            [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "elapsedMilliseconds": NSNumber(value: 10.5),
+                "pingCount": NSNumber(value: 1),
+            ],
+            [
+                "stage": "keepalive-user-rule-final-restore",
+                "category": "complete",
+                "elapsedMilliseconds": NSNumber(value: 75_001),
+                "pingCount": NSNumber(value: 1),
+            ],
+            [
+                "stage": "keepalive-catalog-reconcile-protection",
+                "category": "start",
+                "operationClass": "secret-not-logged",
+                "elapsedMilliseconds": NSNumber(value: 10_000),
+                "pingCount": NSNumber(value: 1),
+            ],
+        ]
+        for invalidKeepaliveBody in invalidKeepaliveBodies {
+            XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(
+                body: invalidKeepaliveBody
+            ))
+        }
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "catalog-initial-readiness",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+            "pingCount": NSNumber(value: 1),
+        ]))
     }
 
     private func measureUBOLStartupStage<StageResult>(
