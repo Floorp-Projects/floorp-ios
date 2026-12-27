@@ -12,6 +12,46 @@ import XCTest
 @testable import Client
 
 @MainActor
+private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    static let messageHandlerName = "floorpUBOLStartupStage"
+
+    private static let allowedStages: Set<String> = [
+        "catalog-script-start",
+        "catalog-import-extension",
+        "catalog-import-config",
+        "catalog-import-debug",
+        "catalog-initial-readiness",
+        "catalog-import-reconcile",
+        "catalog-reconcile-protection",
+        "catalog-final-readiness",
+        "catalog-registered-content-scripts",
+    ]
+
+    static func validatedLogLine(body: Any) -> String? {
+        guard let body = body as? [String: Any],
+              let stage = body["stage"] as? String,
+              allowedStages.contains(stage),
+              let elapsed = body["elapsedMilliseconds"] as? NSNumber,
+              elapsed.int64Value >= 0 else {
+            return nil
+        }
+        return "FLOORP_UBOL_STARTUP_STAGE stage=\(stage) "
+            + "elapsed_ms=\(elapsed.uint64Value)"
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.messageHandlerName,
+              let line = Self.validatedLogLine(body: message.body) else {
+            return
+        }
+        print(line)
+    }
+}
+
+@MainActor
 final class FloorpWebExtensionTestRuntimeRetainer {
     private final class Runtime {
         private var objects = [ObjectIdentifier: AnyObject]()
@@ -151,6 +191,46 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
 #else
         throw XCTSkip("The readiness timeout accessor is available only in test builds")
+#endif
+    }
+
+    func testUBOLStartupStageMeasurementsUseFixedStagesAndRejectUnsafeScriptPayloads() throws {
+#if DEBUG || TESTING
+        let measurement = try XCTUnwrap(FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .semanticReadinessJavaScript,
+            identifier: FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        ))
+        XCTAssertEqual(
+            measurement.finishLine(endedAt: measurement.startedAt + 1_234_000_000),
+            "FLOORP_UBOL_STARTUP_STAGE stage=semantic-readiness-javascript elapsed_ms=1234"
+        )
+        XCTAssertNil(FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .backgroundReadiness,
+            identifier: FloorpNativeWebExtensionCatalog.darkReader.identifier
+        ))
+        for stage in FloorpNativeWebExtensionStartupStage.allCases {
+            XCTAssertTrue(stage.rawValue.allSatisfy { $0.isLowercase || $0 == "-" })
+        }
+
+        XCTAssertEqual(
+            FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": "catalog-initial-readiness",
+                "elapsedMilliseconds": NSNumber(value: 1234),
+                "url": "https://example.invalid/",
+                "error": "not-logged",
+            ]),
+            "FLOORP_UBOL_STARTUP_STAGE stage=catalog-initial-readiness elapsed_ms=1234"
+        )
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "https://example.invalid/",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "catalog-initial-readiness",
+            "elapsedMilliseconds": NSNumber(value: -1),
+        ]))
+#else
+        throw XCTSkip("Startup stage measurements are available only in test builds")
 #endif
     }
 
@@ -6826,19 +6906,63 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 
         do {
             let webViewConfiguration = try XCTUnwrap(context.webViewConfiguration)
+            let startupStageMessageHandler = FloorpUBOLStartupStageScriptMessageHandler()
+            let userContentController = webViewConfiguration.userContentController
+            userContentController.removeScriptMessageHandler(
+                forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+                contentWorld: .page
+            )
+            userContentController.add(
+                startupStageMessageHandler,
+                contentWorld: .page,
+                name: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName
+            )
+            defer {
+                userContentController.removeScriptMessageHandler(
+                    forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+                    contentWorld: .page
+                )
+                _ = startupStageMessageHandler
+            }
             let extensionWebView = WKWebView(frame: .zero, configuration: webViewConfiguration)
             retainedExtensionWebView = extensionWebView
             let navigation = FloorpWebExtensionNavigationWaiter()
-            try await navigation.load(
-                context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
-                in: extensionWebView
-            )
-            try await loadBackgroundContent(in: context, strictCompletion: true)
-            let runtime = try await extensionWebView.floorpCallAsyncJavaScript(
+            try await measureUBOLStartupStage(.readinessPageNavigation) {
+                try await navigation.load(
+                    context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
+                    in: extensionWebView
+                )
+            }
+            try await measureUBOLStartupStage(.backgroundContentLoad) {
+                try await loadBackgroundContent(in: context, strictCompletion: true)
+            }
+            let runtime: [String: Any]?
+            do {
+                let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+                    stage: .semanticReadinessJavaScript,
+                    identifier: item.identifier
+                )
+                defer { measurement?.finish() }
+                runtime = try await extensionWebView.floorpCallAsyncJavaScript(
                 """
+                const floorpStartupStartedAt = performance.now();
+                const floorpMarkStartupStage = (stage) => {
+                    try {
+                        window.webkit?.messageHandlers?.floorpUBOLStartupStage?.postMessage({
+                            stage,
+                            elapsedMilliseconds: Math.round(
+                                performance.now() - floorpStartupStartedAt
+                            ),
+                        });
+                    } catch {}
+                };
+                floorpMarkStartupStage('catalog-script-start');
                 const extension = await import(browser.runtime.getURL('js/ext.js'));
+                floorpMarkStartupStage('catalog-import-extension');
                 const config = await import(browser.runtime.getURL('js/config.js'));
+                floorpMarkStartupStage('catalog-import-config');
                 const debug = await import(browser.runtime.getURL('js/debug.js'));
+                floorpMarkStartupStage('catalog-import-debug');
                 const checkedReadiness = (response, settled = false) => {
                     const valid = response instanceof Object &&
                         (response.ready === true || response.ready === false) &&
@@ -6858,6 +6982,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 const initialReadiness = checkedReadiness(
                     await browser.runtime.sendMessage({ what: 'floorpReadiness' })
                 );
+                floorpMarkStartupStage('catalog-initial-readiness');
                 const reconciliationRequired =
                     initialReadiness.foregroundReconciliationRequired === true;
                 if ( initialReadiness.ready !== !reconciliationRequired ) {
@@ -6869,6 +6994,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     const module = await import(
                         browser.runtime.getURL('js/floorp-reconcile.js')
                     );
+                    floorpMarkStartupStage('catalog-import-reconcile');
                     const options = typeof initialReadiness.settingsRestoreId === 'string'
                         ? { settingsRestoreId: initialReadiness.settingsRestoreId }
                         : {};
@@ -6876,11 +7002,14 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                         await module.reconcileProtection(options),
                         true
                     );
+                    floorpMarkStartupStage('catalog-reconcile-protection');
                     readiness = await browser.runtime.sendMessage({ what: 'floorpReadiness' });
                 }
                 readiness = checkedReadiness(readiness, true);
+                floorpMarkStartupStage('catalog-final-readiness');
                 const registeredContentScripts =
                     await browser.scripting.getRegisteredContentScripts();
+                floorpMarkStartupStage('catalog-registered-content-scripts');
                 return {
                     baseURL: browser.runtime.getURL(''),
                     flavor: extension.webextFlavor,
@@ -6900,7 +7029,8 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 arguments: ["expectedVersion": item.expectedVersion],
                 contentWorld: .page,
                 timeoutNanoseconds: backgroundReadinessTimeout
-            ) as? [String: Any]
+                ) as? [String: Any]
+            }
             let runtimeResult = try XCTUnwrap(runtime)
             XCTAssertTrue(
                 (runtimeResult["baseURL"] as? String)?.hasPrefix("safari-web-extension:") == true
@@ -10828,6 +10958,18 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             url: URL(fileURLWithPath: directory, isDirectory: true)
                 .appendingPathComponent("registry-v2.json")
         )
+    }
+
+    private func measureUBOLStartupStage<StageResult>(
+        _ stage: FloorpNativeWebExtensionStartupStage,
+        operation: () async throws -> StageResult
+    ) async rethrows -> StageResult {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: stage,
+            identifier: FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        )
+        defer { measurement?.finish() }
+        return try await operation()
     }
 
     private func floorpNativeWebExtensionStageStart(

@@ -254,6 +254,9 @@ class FloorpCIPythonContractTests(unittest.TestCase):
 
     def test_heavy_native_webextension_cold_lane_preserves_the_broad_contract(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        build_job = workflow.split("  build-and-test:\n", 1)[1].split(
+            "\n  webextension-os-matrix:\n", 1
+        )[0]
         unit_step = self._step(workflow, "Run unit tests")
         cold_step = self._step(workflow, "Run heavy native WebExtension cold tests")
         upload_step = self._step(workflow, "Upload heavy native WebExtension cold-test result")
@@ -285,7 +288,9 @@ class FloorpCIPythonContractTests(unittest.TestCase):
         for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
             self.assertNotIn(selector, unit_step)
 
-        self.assertIn("timeout-minutes: 60", cold_step)
+        self.assertRegex(build_job, r"(?m)^    runs-on: macos-26-intel$")
+        self.assertRegex(build_job, r"(?m)^    timeout-minutes: 360$")
+        self.assertIn("timeout-minutes: 120", cold_step)
         self.assertEqual(cold_step.count("-only-testing:"), 1)
         self.assertIn('-only-testing:"$heavy_test"', cold_step)
         self.assertIn("-parallel-testing-enabled NO", cold_step)
@@ -305,6 +310,12 @@ class FloorpCIPythonContractTests(unittest.TestCase):
             "native-webextension-cold-${test_method}-attempt-${attempt}-tests.json",
             cold_step,
         )
+        self.assertIn(
+            'validated_result_root="$RUNNER_TEMP/FloorpNativeWebExtensionColdValidated"',
+            cold_step,
+        )
+        self.assertIn('mkdir -p "$validated_result_root"', cold_step)
+        self.assertIn('mv "$result_path" "$validated_result_path"', cold_step)
         self.assertIn("check-xctest-single-result.py", cold_step)
         self.assertIn('--test "${heavy_test}()"', cold_step)
         self.assertIn('retry_selectors+=("$heavy_test")', cold_step)
@@ -321,10 +332,22 @@ class FloorpCIPythonContractTests(unittest.TestCase):
 
         self.assertIn("if: always()", upload_step)
         self.assertIn("floorp-native-webextension-cold-${{ github.run_id }}", upload_step)
-        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", upload_step)
+        self.assertIn(
+            "${{ runner.temp }}/FloorpNativeWebExtensionColdValidated/*.xcresult",
+            upload_step,
+        )
+        self.assertNotIn(
+            "${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", upload_step
+        )
         self.assertIn("${{ runner.temp }}/native-webextension-cold-*.log", upload_step)
         self.assertIn("${{ runner.temp }}/native-webextension-cold-*-tests.json", upload_step)
-        self.assertIn("${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", diagnostics_step)
+        self.assertIn(
+            "${{ runner.temp }}/FloorpNativeWebExtensionColdValidated/*.xcresult",
+            diagnostics_step,
+        )
+        self.assertNotIn(
+            "${{ runner.temp }}/FloorpNativeWebExtensionCold-*.xcresult", diagnostics_step
+        )
         self.assertIn("${{ runner.temp }}/native-webextension-cold-*.log", diagnostics_step)
         self.assertIn("${{ runner.temp }}/native-webextension-cold-*-tests.json", diagnostics_step)
         self.assertIn(f"-only-testing:{production_host_test}", production_step)
@@ -551,7 +574,9 @@ print(json.dumps(report))
                         for line in record_path.read_text().splitlines()
                         if line.strip()
                     ]
-                artifacts = sorted(path.name for path in directory.iterdir())
+                artifacts = sorted(
+                    str(path.relative_to(directory)) for path in directory.rglob("*")
+                )
                 return process, invocations, artifacts
 
         syntax = subprocess.run(
@@ -582,12 +607,19 @@ print(json.dumps(report))
             self.assertIn("720", arguments)
             result_paths.append(invocation["resultPath"])
         self.assertEqual(len(result_paths), len(set(result_paths)))
+        validated_root = "FloorpNativeWebExtensionColdValidated"
+        self.assertIn(validated_root, artifacts)
         for selector in HEAVY_NATIVE_WEBEXTENSION_TESTS:
             method = selector.rsplit("/", 1)[1]
-            self.assertIn(f"FloorpNativeWebExtensionCold-{method}-attempt-1.xcresult", artifacts)
+            result_name = f"FloorpNativeWebExtensionCold-{method}-attempt-1.xcresult"
+            self.assertIn(f"{validated_root}/{result_name}", artifacts)
+            self.assertNotIn(result_name, artifacts)
             self.assertIn(f"native-webextension-cold-{method}-attempt-1.log", artifacts)
             self.assertIn(f"native-webextension-cold-{method}-attempt-1-tests.json", artifacts)
-            self.assertNotIn(f"FloorpNativeWebExtensionCold-{method}-attempt-2.xcresult", artifacts)
+            self.assertNotIn(
+                f"{validated_root}/FloorpNativeWebExtensionCold-{method}-attempt-2.xcresult",
+                artifacts,
+            )
 
         first_selector = HEAVY_NATIVE_WEBEXTENSION_TESTS[0]
         first_method = first_selector.rsplit("/", 1)[1]
@@ -614,19 +646,44 @@ print(json.dumps(report))
         self.assertEqual(retry_invocations[0]["attempt"], "2")
         self.assertIn(f"native-webextension-cold-{first_method}-attempt-1.log", artifacts)
         self.assertIn(f"native-webextension-cold-{first_method}-attempt-2.log", artifacts)
+        self.assertIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{first_method}-attempt-1.xcresult",
+            artifacts,
+        )
+        self.assertIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{first_method}-attempt-2.xcresult",
+            artifacts,
+        )
 
-        process, invocations, _ = run_lane(
+        process, invocations, artifacts = run_lane(
             xcodebuild_statuses={first_key: 65, retry_key: 65},
             xcresult_results={first_key: "failed", retry_key: "failed"},
         )
         self.assertEqual(process.returncode, 65, process.stdout + process.stderr)
         self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS) + 1)
         self.assertIn("failed both its initial attempt and isolated retry", process.stdout)
+        self.assertIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{first_method}-attempt-1.xcresult",
+            artifacts,
+        )
+        self.assertIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{first_method}-attempt-2.xcresult",
+            artifacts,
+        )
 
-        process, invocations, _ = run_lane(xcresult_results={first_key: "failed"})
+        process, invocations, artifacts = run_lane(xcresult_results={first_key: "failed"})
         self.assertEqual(process.returncode, 1, process.stdout + process.stderr)
         self.assertEqual(len(invocations), len(HEAVY_NATIVE_WEBEXTENSION_TESTS))
         self.assertIn("not consistent single-attempt evidence", process.stdout)
+        self.assertNotIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{first_method}-attempt-1.xcresult",
+            artifacts,
+        )
+        second_method = HEAVY_NATIVE_WEBEXTENSION_TESTS[1].rsplit("/", 1)[1]
+        self.assertIn(
+            f"{validated_root}/FloorpNativeWebExtensionCold-{second_method}-attempt-1.xcresult",
+            artifacts,
+        )
 
         process, invocations, _ = run_lane(
             xcodebuild_statuses={first_key: 65},

@@ -764,6 +764,7 @@
         "SettingsCoordinatorTests/testWebExtensionsSettingsRoute_showsExtensionsSettingsPage()",
         "MainMenuCoordinatorTests/testHandleNavigation_webExtensionActions_callsDelegate()",
         "FloorpNativeWebExtensionIntegrationTests/testColdReadinessBudgetsStayScopedToLifecycleOwnedSurfaces()",
+        "FloorpNativeWebExtensionIntegrationTests/testUBOLStartupStageMeasurementsUseFixedStagesAndRejectUnsafeScriptPayloads()",
         "FloorpNativeWebExtensionIntegrationTests/testBundledDarkReaderZIPIsVerifiedAndLoadsWithNativeWebKit()",
         "FloorpNativeWebExtensionIntegrationTests/testMainMenuSelectsDarkReaderFromTwoActionPickerAndPresentsInteractivePopup()",
         "FloorpNativeWebExtensionIntegrationTests/testMainMenuOpensOnlyAvailableDarkReaderActionDirectlyOnMinimumOS()",

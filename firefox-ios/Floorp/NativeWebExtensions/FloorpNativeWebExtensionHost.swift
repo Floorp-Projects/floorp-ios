@@ -8,6 +8,49 @@ import Shared
 import UIKit
 import WebKit
 
+enum FloorpNativeWebExtensionStartupStage: String, CaseIterable {
+    case packagePreparation = "package-preparation"
+    case contextLoad = "context-load"
+    case backgroundReadiness = "background-readiness"
+    case readinessAttempt = "readiness-attempt"
+    case readinessPageNavigation = "readiness-page-navigation"
+    case backgroundContentLoad = "background-content-load"
+    case semanticReadinessJavaScript = "semantic-readiness-javascript"
+
+    func logLine(startedAt: UInt64, endedAt: UInt64) -> String {
+        let elapsedNanoseconds = endedAt >= startedAt ? endedAt - startedAt : 0
+        return "FLOORP_UBOL_STARTUP_STAGE stage=\(rawValue) "
+            + "elapsed_ms=\(elapsedNanoseconds / 1_000_000)"
+    }
+}
+
+struct FloorpNativeWebExtensionStartupStageMeasurement {
+    let stage: FloorpNativeWebExtensionStartupStage
+    let startedAt: UInt64
+
+    init?(stage: FloorpNativeWebExtensionStartupStage, identifier: String) {
+#if DEBUG || TESTING
+        guard identifier == FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier else {
+            return nil
+        }
+        self.stage = stage
+        startedAt = DispatchTime.now().uptimeNanoseconds
+#else
+        return nil
+#endif
+    }
+
+    func finishLine(endedAt: UInt64 = DispatchTime.now().uptimeNanoseconds) -> String {
+        stage.logLine(startedAt: startedAt, endedAt: endedAt)
+    }
+
+    func finish() {
+#if DEBUG || TESTING
+        print(finishLine())
+#endif
+    }
+}
+
 extension Notification.Name {
     static let floorpNativeWebExtensionActionsDidChange = Notification.Name(
         "FloorpNativeWebExtensionActionsDidChange"
@@ -4486,6 +4529,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
         identifier: String,
         timeoutNanoseconds: UInt64
     ) async throws {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .backgroundContentLoad,
+            identifier: identifier
+        )
+        defer { measurement?.finish() }
         if let pendingID = pendingBackgroundLoadCallbacks.first(where: {
             $0.value === context
         })?.key {
@@ -4541,6 +4589,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
               context.webExtension.hasBackgroundContent,
               FloorpNativeWebExtensionCatalog.item(identifier: identifier)?
                 .requiresBackgroundReadiness == true else { return }
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .backgroundReadiness,
+            identifier: identifier
+        )
+        defer { measurement?.finish() }
         let start = DispatchTime.now().uptimeNanoseconds
         let addition = start.addingReportingOverflow(timeoutNanoseconds)
         let deadline = addition.overflow ? UInt64.max : addition.partialValue
@@ -4692,6 +4745,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
                 throw FloorpNativeWebExtensionError.hostUnavailable
             }
             attempt += 1
+            let attemptMeasurement = FloorpNativeWebExtensionStartupStageMeasurement(
+                stage: .readinessAttempt,
+                identifier: identifier
+            )
+            defer { attemptMeasurement?.finish() }
             let attemptStart = DispatchTime.now().uptimeNanoseconds
             let remainingBudget = try remainingTimeout()
             let pageNavigationBudget = Self.readinessPageNavigationTimeout(
@@ -4746,6 +4804,7 @@ final class FloorpNativeWebExtensionHost: NSObject {
             // it before the first WebKit await so a concurrent disable/update
             // cannot unload its context out from under the native callback.
             activeBackgroundReadinessOperations[readinessOperationID] = context
+            var activeStageMeasurement: FloorpNativeWebExtensionStartupStageMeasurement?
             let result: Any?
             do {
                 if identifier == FloorpNativeWebExtensionCatalog.darkReader.identifier,
@@ -4768,6 +4827,10 @@ final class FloorpNativeWebExtensionHost: NSObject {
                     )
 #endif
                 }
+                activeStageMeasurement = FloorpNativeWebExtensionStartupStageMeasurement(
+                    stage: .readinessPageNavigation,
+                    identifier: identifier
+                )
                 try await probe.load(
                     readinessURL,
                     in: readinessSurface.webView,
@@ -4777,6 +4840,8 @@ final class FloorpNativeWebExtensionHost: NSObject {
                         pageNavigationBudget
                     )
                 )
+                activeStageMeasurement?.finish()
+                activeStageMeasurement = nil
                 if !didLoadBackgroundContent {
                     try await loadBackgroundContent(
                         in: context,
@@ -4796,6 +4861,10 @@ final class FloorpNativeWebExtensionHost: NSObject {
                 // Recreate the WebView for every attempt: WebKit can evict either
                 // this page or the nonpersistent background page while an
                 // extension is still completing asynchronous startup work.
+                activeStageMeasurement = FloorpNativeWebExtensionStartupStageMeasurement(
+                    stage: .semanticReadinessJavaScript,
+                    identifier: identifier
+                )
                 result = try await {
 #if DEBUG || TESTING
                     if let injectedResponse = backgroundReadinessResponseHookForTesting?(
@@ -4819,7 +4888,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
                         timeoutNanoseconds: try remainingAttemptTimeout()
                     )
                 }()
+                activeStageMeasurement?.finish()
+                activeStageMeasurement = nil
             } catch {
+                activeStageMeasurement?.finish()
+                activeStageMeasurement = nil
                 let shouldRetry = shouldRetryBundledExtensionReadinessProbe(after: error)
                 let callbackRequiresRetention = probe.requiresProcessLifetimeRetention
                 if callbackRequiresRetention {
@@ -5099,6 +5172,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
         _ context: WKWebExtensionContext,
         identifier: String
     ) throws {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .contextLoad,
+            identifier: identifier
+        )
+        defer { measurement?.finish() }
         guard !wasContextConsumedInThisController(context.uniqueIdentifier) else {
             setContextLifecycleQuiesced(true, identifier: identifier)
             throw FloorpNativeWebExtensionError.restartRequired("Loading this extension again")
@@ -5647,6 +5725,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
     }
 
     private func makeContext(for record: FloorpNativeWebExtensionRecord) async throws -> WKWebExtensionContext {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .packagePreparation,
+            identifier: record.id
+        )
+        defer { measurement?.finish() }
         let package = try await installer.verifiedPackage(for: record)
         guard package.sha256 == record.sha256 else {
             throw FloorpNativeWebExtensionError.packageDigestMismatch(
@@ -5674,6 +5757,11 @@ final class FloorpNativeWebExtensionHost: NSObject {
     }
 
     private func prepareBundledExtension(identifier: String) async throws -> PreparedExtension {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .packagePreparation,
+            identifier: identifier
+        )
+        defer { measurement?.finish() }
         guard let item = FloorpNativeWebExtensionCatalog.item(identifier: identifier) else {
             throw FloorpNativeWebExtensionError.catalogResourceMissing(identifier)
         }

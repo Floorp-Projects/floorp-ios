@@ -93,7 +93,7 @@ class FloorpWebExtensionOSMatrixContractTests(unittest.TestCase):
             "\n  webextension-os-matrix:\n", 1
         )[0]
         self.assertIn("runs-on: macos-26-intel", build_job)
-        self.assertIn("timeout-minutes: 300", build_job)
+        self.assertIn("timeout-minutes: 360", build_job)
         self.assertIn("      - name: Run unit tests\n        timeout-minutes: 90", build_job)
         self.assertNotIn("timeout-minutes: 180", build_job)
         self.assertNotIn("continue-on-error:", self.job)
