@@ -764,6 +764,7 @@
         "SettingsCoordinatorTests/testWebExtensionsSettingsRoute_showsExtensionsSettingsPage()",
         "MainMenuCoordinatorTests/testHandleNavigation_webExtensionActions_callsDelegate()",
         "FloorpNativeWebExtensionIntegrationTests/testColdReadinessBudgetsStayScopedToLifecycleOwnedSurfaces()",
+        "FloorpNativeWebExtensionIntegrationTests/testUBOLStartupStageMeasurementsUseFixedStagesAndRejectUnsafeScriptPayloads()",
         "FloorpNativeWebExtensionIntegrationTests/testBundledDarkReaderZIPIsVerifiedAndLoadsWithNativeWebKit()",
         "FloorpNativeWebExtensionIntegrationTests/testMainMenuSelectsDarkReaderFromTwoActionPickerAndPresentsInteractivePopup()",
         "FloorpNativeWebExtensionIntegrationTests/testMainMenuOpensOnlyAvailableDarkReaderActionDirectlyOnMinimumOS()",
@@ -887,6 +888,12 @@
         "TabWebViewTests/testOffloadedNativeWebExtensionSurfaceRestoresItsExtensionConfiguration()",
         "FloorpUBOLWebKitDiagnosticsTests/testOfficialUBOLWebKitDNRCompilerMatrixAndBisectsSingletonFailures()",
         "FloorpUBOLWebKitDiagnosticsTests/testJavaScriptTimeoutQuarantinesWebViewForProcessLifetimeWhenCallbackOutlivesTimeout()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorAcceptsCompletedRequiredUpdate()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorRejectsNoDifferenceWithoutUpdate()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorRejectsNoopUpdateReadbackMismatch()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorRejectsIncompleteAPICompletion()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorRejectsMissingRequiredField()",
+        "FloorpUBOLWebKitDiagnosticsTests/testInitialRulesetUpdateValidatorRejectsInvalidJSON()",
         "FloorpUBOLWebKitDiagnosticsTests/testOfficialUBOLReleaseAcceptanceGates()"
       ],
       "target": {

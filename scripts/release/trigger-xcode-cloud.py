@@ -13,6 +13,7 @@ import argparse
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,6 +21,19 @@ import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
+
+
+SOURCE_REFERENCE_SYNC_TIMEOUT_SECONDS = 300
+SOURCE_REFERENCE_SYNC_INTERVAL_SECONDS = 10
+REMOTE_SOURCE_REFERENCE_TIMEOUT_SECONDS = 20
+
+
+class SourceReferenceNotFound(ValueError):
+    pass
+
+
+class SourceReferenceDeleted(ValueError):
+    pass
 
 
 CLIENT_PATH = Path(__file__).with_name("app-store-connect-api.py")
@@ -162,12 +176,15 @@ def resolve_source_reference(
     canonical_prefix = "heads" if reference_kind == "branch" else "tags"
     canonical = f"refs/{canonical_prefix}/{reference_name}"
     matches = []
+    conflicting_canonical_matches = []
+    deleted_matches = []
     for row in rows:
         if not isinstance(row, dict) or row.get("type") != "scmGitReferences":
             continue
         attributes = row.get("attributes")
-        if not isinstance(attributes, dict) or attributes.get("isDeleted") is True:
+        if not isinstance(attributes, dict):
             continue
+        is_deleted = attributes.get("isDeleted") is True
         actual_kind = attributes.get("kind")
         if not isinstance(actual_kind, str) or actual_kind.lower() != reference_kind:
             continue
@@ -175,16 +192,111 @@ def resolve_source_reference(
         # the short display name is not enough.  Require both the API's name
         # and its canonical Git namespace to agree, so a malformed or
         # same-looking reference cannot be passed as the protected tag.
-        if (
-            attributes.get("name") == reference_name
-            and attributes.get("canonicalName") == canonical
-        ):
-            matches.append(row)
-    if len(matches) != 1:
+        if attributes.get("name") != reference_name:
+            continue
+        if attributes.get("canonicalName") == canonical:
+            if is_deleted:
+                deleted_matches.append(row)
+            else:
+                matches.append(row)
+        elif not is_deleted:
+            conflicting_canonical_matches.append(row)
+    if conflicting_canonical_matches:
         raise ValueError(
-            f"expected one live {reference_kind} reference for {reference_name!r}, found {len(matches)}"
+            f"expected one live {reference_kind} reference for {reference_name!r}; "
+            "conflicting canonical namespace"
         )
+    message = (
+        f"expected one live {reference_kind} reference for {reference_name!r}, found {len(matches)}"
+    )
+    if len(matches) == 0:
+        if deleted_matches:
+            raise SourceReferenceDeleted(
+                f"{reference_kind} reference {reference_name!r} is deleted in Xcode Cloud"
+            )
+        raise SourceReferenceNotFound(message)
+    if len(matches) != 1:
+        raise ValueError(message)
     return matches[0]
+
+
+def verify_remote_source_head(
+    repository_url: str,
+    reference_name: str,
+    reference_kind: str,
+    expected_head: str,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    canonical_prefix = "heads" if reference_kind == "branch" else "tags"
+    canonical = f"refs/{canonical_prefix}/{reference_name}"
+    command = [
+        "git",
+        "ls-remote",
+        "--refs",
+        repository_url,
+        canonical,
+    ]
+    try:
+        completed = runner(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=REMOTE_SOURCE_REFERENCE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f"timed out verifying remote {reference_kind} reference {reference_name!r}"
+        ) from error
+    if completed.returncode != 0:
+        raise ValueError(
+            f"could not verify remote {reference_kind} reference {reference_name!r}"
+        )
+    rows = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            raise ValueError("remote Git reference output is malformed")
+        rows.append(fields)
+    if len(rows) != 1 or rows[0][1] != canonical:
+        raise ValueError(
+            f"expected one remote {reference_kind} reference for {reference_name!r}, "
+            f"found {len(rows)}"
+        )
+    actual_head = rows[0][0]
+    if actual_head != expected_head:
+        raise ValueError(
+            f"remote {reference_kind} reference {reference_name!r} points to "
+            f"{actual_head}, not expected source head {expected_head}"
+        )
+
+
+def resolve_source_reference_when_indexed(
+    api: Callable[..., dict[str, Any]],
+    repository_id: str,
+    reference_name: str,
+    reference_kind: str,
+    timeout_seconds: int = SOURCE_REFERENCE_SYNC_TIMEOUT_SECONDS,
+    interval_seconds: int = SOURCE_REFERENCE_SYNC_INTERVAL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    if timeout_seconds < 0 or interval_seconds <= 0:
+        raise ValueError("Git reference synchronization bounds are invalid")
+    deadline = clock() + timeout_seconds
+    while True:
+        try:
+            return resolve_source_reference(api, repository_id, reference_name, reference_kind)
+        except SourceReferenceNotFound:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+            print(
+                "Waiting for Xcode Cloud to index the "
+                f"{reference_kind} reference {reference_name!r}",
+                flush=True,
+            )
+            sleep(min(interval_seconds, remaining))
 
 
 def resolve_branch(
@@ -336,7 +448,18 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
         arguments.app_id,
         arguments.expected_bundle_id,
     )
-    reference = resolve_source_reference(api, repository_id, source_name, source_kind)
+    verify_remote_source_head(
+        arguments.expected_repository,
+        source_name,
+        source_kind,
+        arguments.expected_head,
+    )
+    if source_kind == "tag":
+        reference = resolve_source_reference_when_indexed(
+            api, repository_id, source_name, source_kind
+        )
+    else:
+        reference = resolve_source_reference(api, repository_id, source_name, source_kind)
     reference_id = reference.get("id")
     if not isinstance(reference_id, str) or not reference_id:
         raise ValueError("resolved Git reference has no ID")
@@ -359,6 +482,13 @@ def run(arguments: argparse.Namespace) -> dict[str, Any]:
     signing_preflight = verify_distribution_signing_capability(
         api, arguments.expected_bundle_id
     )
+    if source_kind == "tag":
+        verify_remote_source_head(
+            arguments.expected_repository,
+            source_name,
+            source_kind,
+            arguments.expected_head,
+        )
     token = client.make_jwt(issuer_id, key_id, private_key, int(time.time()))
     start_response = client.guarded_write(
         "POST",

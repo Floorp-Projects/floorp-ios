@@ -225,7 +225,13 @@ class FloorpNotesSyncBuildContractTests(unittest.TestCase):
         shutil.copy2(preparer_source, preparer)
         (self.repository / ".nvmrc").write_text("24.18.1\n")
 
-        fake_node_root = self.root / "node-v24.18.1-darwin-arm64"
+        host = os.uname()
+        self.assertEqual(host.sysname, "Darwin")
+        node_arch, production_digest = {
+            "arm64": ("arm64", "eb02f7fab96d3d67de40c5ec8566096fcb4c2026728787683ae5a97eb612b941"),
+            "x86_64": ("x64", "6fb20fceacbb157c2f95825b80df4a454a0f6d81cdcd7bb81eeae9147e0e76ec"),
+        }[host.machine]
+        fake_node_root = self.root / f"node-v24.18.1-darwin-{node_arch}"
         fake_node_bin = fake_node_root / "bin"
         fake_node_bin.mkdir(parents=True)
         fake_node = fake_node_bin / "node"
@@ -234,20 +240,14 @@ class FloorpNotesSyncBuildContractTests(unittest.TestCase):
         fake_npm = fake_node_bin / "npm"
         fake_npm.write_text("#!/bin/sh\nprintf '11.16.0\\n'\n")
         fake_npm.chmod(0o755)
-        fake_node_archive = self.root / "node-v24.18.1-darwin-arm64.tar.gz"
+        fake_node_archive = self.root / f"{fake_node_root.name}.tar.gz"
         with tarfile.open(fake_node_archive, "w:gz") as archive:
             archive.add(fake_node_root, arcname=fake_node_root.name)
         fake_node_sha256 = hashlib.sha256(fake_node_archive.read_bytes()).hexdigest()
 
         preparer_text = preparer.read_text()
-        production_node_url = (
-            'NODE_ARCHIVE_URL = f"https://nodejs.org/download/release/'
-            'v{NODE_VERSION}/{NODE_ARCHIVE_NAME}"'
-        )
-        production_node_sha256 = (
-            'NODE_ARCHIVE_SHA256 = '
-            '"eb02f7fab96d3d67de40c5ec8566096fcb4c2026728787683ae5a97eb612b941"'
-        )
+        production_node_url = 'NODE_ARCHIVE_BASE_URL = f"https://nodejs.org/download/release/v{NODE_VERSION}"'
+        production_node_sha256 = f'"{production_digest}"'
         production_node_protocol = '"--proto",\n            "=https",'
         self.assertEqual(preparer_text.count(production_node_url), 1)
         self.assertEqual(preparer_text.count(production_node_sha256), 1)
@@ -256,11 +256,11 @@ class FloorpNotesSyncBuildContractTests(unittest.TestCase):
             preparer_text
             .replace(
                 production_node_url,
-                f"NODE_ARCHIVE_URL = {fake_node_archive.as_uri()!r}",
+                f"NODE_ARCHIVE_BASE_URL = {self.root.as_uri()!r}",
             )
             .replace(
                 production_node_sha256,
-                f"NODE_ARCHIVE_SHA256 = {fake_node_sha256!r}",
+                repr(fake_node_sha256),
             )
             .replace(
                 production_node_protocol,
@@ -1318,9 +1318,11 @@ class FloorpNotesSyncBuildContractTests(unittest.TestCase):
             generated_manifest["tools"]["glean_parser_requirement"],
             "20.0",
         )
-        self.assertRegex(
-            generated_manifest["tools"]["node_archive"]["sha256"],
-            r"^[0-9a-f]{64}$",
+        node_arch = {"arm64": "arm64", "x86_64": "x64"}[os.uname().machine]
+        archive = self.root / f"node-v24.18.1-darwin-{node_arch}.tar.gz"
+        self.assertEqual(
+            generated_manifest["tools"]["node_archive"],
+            {"name": archive.name, "url": archive.as_uri(), "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()},
         )
         generated_paths = {
             entry["path"] for entry in generated_manifest["generated_files"]

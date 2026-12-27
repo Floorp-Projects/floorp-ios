@@ -26,6 +26,7 @@ env:
   FLOORP_XCODE_CLOUD_WORKFLOW_ID: "f75adb00-1ca4-4b24-9bec-f6b5b943903a"
   FLOORP_XCODE_CLOUD_WORKFLOW_NAME: "Floorp TestFlight Manual"
   FLOORP_XCODE_CLOUD_REPOSITORY: "https://github.com/Floorp-Projects/floorp-ios.git"
+  FLOORP_TESTFLIGHT_PUBLIC_LINK: "https://testflight.apple.com/join/gW81VhH9"
   FLOORP_CI_WORKFLOW_ID: "324234585"
   FLOORP_SOURCE_TAG: ${{ inputs.source_tag }}
 
@@ -38,7 +39,7 @@ jobs:
       app_store_connect_build_number: ${{ steps.xcode_cloud.outputs.build_number }}
     # Artifact verification needs Apple's codesign, security, plutil, and
     # dwarfdump tools after Xcode Cloud finishes the signed export.
-    runs-on: macos-26
+    runs-on: macos-26-intel
     # The client permits up to 180 minutes for Xcode Cloud plus 60 minutes for
     # App Store processing; allow another 90 minutes to download, verify, and
     # retain both signed distribution artifacts without weakening either wait.
@@ -156,6 +157,18 @@ jobs:
               handle.write(f"APP_STORE_CONNECT_KEY_ID={key_id}\n")
               handle.write(f"APP_STORE_CONNECT_PRIVATE_KEY_PATH={key_path}\n")
           PY
+
+      - name: Resolve existing external beta group
+        run: |
+          set -euo pipefail
+          group_json="$RUNNER_TEMP/floorp-external-beta-group.json"
+          python3 scripts/release/resolve-floorp-external-beta-group.py \
+            --client scripts/release/app-store-connect-api.py \
+            --app-id "$FLOORP_APP_ID" \
+            --expected-bundle-id "$FLOORP_BUNDLE_ID" \
+            --expected-public-link "$FLOORP_TESTFLIGHT_PUBLIC_LINK" \
+            --output "$group_json"
+          printf 'FLOORP_EXTERNAL_BETA_GROUP=%s\n' "$group_json" >> "$GITHUB_ENV"
 
       - name: Start Xcode Cloud and wait for completion
         id: xcode_cloud
@@ -354,6 +367,43 @@ jobs:
             --output "$notes"
           printf 'FLOORP_APP_REVIEW_NOTES=%s\n' "$notes" >> "$GITHUB_ENV"
 
+      - name: Submit exact build to existing external beta group
+        env:
+          FLOORP_XCODE_CLOUD_RUN_ID: ${{ steps.xcode_cloud.outputs.run_id }}
+          FLOORP_ASC_BUILD_ID: ${{ steps.xcode_cloud.outputs.build_id }}
+          FLOORP_ASC_BUILD_NUMBER: ${{ steps.xcode_cloud.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          group_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["external_group"]["id"])' "$FLOORP_EXTERNAL_BETA_GROUP")"
+          before="$RUNNER_TEMP/floorp-external-beta-before.json"
+          after="$RUNNER_TEMP/floorp-external-beta-after.json"
+          result="$RUNNER_TEMP/floorp-external-beta-result.json"
+          scripts/release/submit-floorp-external-beta.sh \
+            --client scripts/release/app-store-connect-api.py \
+            --build-receipt "$FLOORP_XCODE_CLOUD_BUILD_RECEIPT" \
+            --xcode-cloud-run-id "$FLOORP_XCODE_CLOUD_RUN_ID" \
+            --xcode-cloud-workflow-id "$FLOORP_XCODE_CLOUD_WORKFLOW_ID" \
+            --expected-source-sha "$GITHUB_SHA" \
+            --app-id "$FLOORP_APP_ID" \
+            --build-id "$FLOORP_ASC_BUILD_ID" \
+            --expected-build-number "$FLOORP_ASC_BUILD_NUMBER" \
+            --expected-bundle-id "$FLOORP_BUNDLE_ID" \
+            --expected-marketing-version "$FLOORP_MARKETING_VERSION" \
+            --expected-platform "$FLOORP_PLATFORM" \
+            --expected-min-os-version "$FLOORP_MIN_OS_VERSION" \
+            --external-group-id "$group_id" \
+            --localization docs/app-store-connect-metadata.json \
+            --review-details "$FLOORP_APP_REVIEW_NOTES" \
+            --before "$before" \
+            --after "$after" \
+            --authorize-mutation \
+            --output "$result"
+          {
+            printf 'FLOORP_EXTERNAL_BETA_BEFORE=%s\n' "$before"
+            printf 'FLOORP_EXTERNAL_BETA_AFTER=%s\n' "$after"
+            printf 'FLOORP_EXTERNAL_BETA_RESULT=%s\n' "$result"
+          } >> "$GITHUB_ENV"
+
       - name: Upload source-bound deployment receipt
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -365,6 +415,10 @@ jobs:
             ${{ runner.temp }}/floorp-xcode-cloud-build-receipt.json
             ${{ runner.temp }}/floorp-xcode-cloud-artifact-retention.json
             ${{ runner.temp }}/floorp-app-review-notes.json
+            ${{ runner.temp }}/floorp-external-beta-group.json
+            ${{ runner.temp }}/floorp-external-beta-before.json
+            ${{ runner.temp }}/floorp-external-beta-after.json
+            ${{ runner.temp }}/floorp-external-beta-result.json
           if-no-files-found: error
           retention-days: 90
 

@@ -12,6 +12,46 @@ import XCTest
 @testable import Client
 
 @MainActor
+private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    static let messageHandlerName = "floorpUBOLStartupStage"
+
+    private static let allowedStages: Set<String> = [
+        "catalog-script-start",
+        "catalog-import-extension",
+        "catalog-import-config",
+        "catalog-import-debug",
+        "catalog-initial-readiness",
+        "catalog-import-reconcile",
+        "catalog-reconcile-protection",
+        "catalog-final-readiness",
+        "catalog-registered-content-scripts",
+    ]
+
+    static func validatedLogLine(body: Any) -> String? {
+        guard let body = body as? [String: Any],
+              let stage = body["stage"] as? String,
+              allowedStages.contains(stage),
+              let elapsed = body["elapsedMilliseconds"] as? NSNumber,
+              elapsed.int64Value >= 0 else {
+            return nil
+        }
+        return "FLOORP_UBOL_STARTUP_STAGE stage=\(stage) "
+            + "elapsed_ms=\(elapsed.uint64Value)"
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.messageHandlerName,
+              let line = Self.validatedLogLine(body: message.body) else {
+            return
+        }
+        print(line)
+    }
+}
+
+@MainActor
 final class FloorpWebExtensionTestRuntimeRetainer {
     private final class Runtime {
         private var objects = [ObjectIdentifier: AnyObject]()
@@ -151,6 +191,46 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
 #else
         throw XCTSkip("The readiness timeout accessor is available only in test builds")
+#endif
+    }
+
+    func testUBOLStartupStageMeasurementsUseFixedStagesAndRejectUnsafeScriptPayloads() throws {
+#if DEBUG || TESTING
+        let measurement = try XCTUnwrap(FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .semanticReadinessJavaScript,
+            identifier: FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        ))
+        XCTAssertEqual(
+            measurement.finishLine(endedAt: measurement.startedAt + 1_234_000_000),
+            "FLOORP_UBOL_STARTUP_STAGE stage=semantic-readiness-javascript elapsed_ms=1234"
+        )
+        XCTAssertNil(FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: .backgroundReadiness,
+            identifier: FloorpNativeWebExtensionCatalog.darkReader.identifier
+        ))
+        for stage in FloorpNativeWebExtensionStartupStage.allCases {
+            XCTAssertTrue(stage.rawValue.allSatisfy { $0.isLowercase || $0 == "-" })
+        }
+
+        XCTAssertEqual(
+            FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": "catalog-initial-readiness",
+                "elapsedMilliseconds": NSNumber(value: 1234),
+                "url": "https://example.invalid/",
+                "error": "not-logged",
+            ]),
+            "FLOORP_UBOL_STARTUP_STAGE stage=catalog-initial-readiness elapsed_ms=1234"
+        )
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "https://example.invalid/",
+            "elapsedMilliseconds": NSNumber(value: 1234),
+        ]))
+        XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+            "stage": "catalog-initial-readiness",
+            "elapsedMilliseconds": NSNumber(value: -1),
+        ]))
+#else
+        throw XCTSkip("Startup stage measurements are available only in test builds")
 #endif
     }
 
@@ -2373,7 +2453,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 
     func testUBOLReadinessRetriesUntilConcurrentTopologyChangesSettle() async throws {
 #if DEBUG || TESTING
-        // Repeated real WebKit probes can exceed the one-minute CI default on
+        // Repeated readiness probes can exceed the one-minute CI default on
         // a loaded Simulator even though every retry continues to make progress.
         executionTimeAllowance = 180
         let profileFixture = try makeIsolatedHostProfile(prefix: "ubol_topology_readiness")
@@ -2413,6 +2493,14 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         var didExerciseTopologyMutation = false
         var didFocusPrivateDuringReadiness = false
         var sameRealmPropertyNotificationCount = 0
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+            guard hookIdentifier == identifier else { return nil }
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        defer { host.backgroundReadinessResponseHookForTesting = nil }
         host.backgroundReadinessAttemptHookForTesting = { hookIdentifier in
             guard hookIdentifier == identifier else { return }
             readinessHookAttempts += 1
@@ -2473,6 +2561,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 #endif
     }
 
+    // swiftlint:disable:next function_body_length
     func testUBOLReadinessRetriesTransientWebKitProbeFailuresWithFreshAttempts() async throws {
 #if DEBUG || TESTING
         let profileFixture = try makeIsolatedHostProfile(prefix: "ubol_readiness_probe_retry")
@@ -2540,35 +2629,70 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             )
         )
         var injectedFailureCount = 0
-        var successfulResponseCount = 0
-        host.backgroundReadinessTransientFailureHookForTesting = { hookIdentifier, _ in
-            guard hookIdentifier == identifier, injectedFailureCount < 2 else { return nil }
+        var readinessAttempts = [Int]()
+        var deferredReleaseAttempts = [Int]()
+        var responseHookAttempts = [Int]()
+        var realReadinessProbeAttempts = [Int]()
+        var createdSurfaces = [Int: WKWebView]()
+        host.backgroundReadinessSurfaceCreatedHookForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return }
+            XCTAssertNil(createdSurfaces[attempt])
+            createdSurfaces[attempt] = webView
+        }
+        host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return }
+            XCTAssertTrue(webView === createdSurfaces[attempt])
+            XCTAssertTrue(
+                FloorpNativeWebExtensionDeferredWebViewRelease.isRetainedForTesting(webView)
+            )
+            XCTAssertFalse(
+                FloorpNativeWebExtensionProcessLifetimeWebViewRegistry
+                    .isPermanentlyRetained(webView)
+            )
+            deferredReleaseAttempts.append(attempt)
+        }
+        host.backgroundReadinessTransientFailureHookForTesting = { hookIdentifier, attempt in
+            guard hookIdentifier == identifier else { return nil }
+            readinessAttempts.append(attempt)
+            guard injectedFailureCount < 2 else { return nil }
             injectedFailureCount += 1
             return injectedFailureCount == 1
                 ? gesturesDeinitTransition
                 : FloorpNativeWebExtensionError.hostUnavailable
         }
-        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, attempt in
             guard hookIdentifier == identifier else { return nil }
-            successfulResponseCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
+            responseHookAttempts.append(attempt)
+            return nil
+        }
+        host.backgroundReadinessJavaScriptOverrideForTesting = { hookIdentifier, attempt, webView in
+            guard hookIdentifier == identifier else { return nil }
+            XCTAssertTrue(webView === createdSurfaces[attempt])
+            realReadinessProbeAttempts.append(attempt)
+            return nil
         }
         defer {
+            host.backgroundReadinessSurfaceCreatedHookForTesting = nil
+            host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = nil
             host.backgroundReadinessTransientFailureHookForTesting = nil
             host.backgroundReadinessResponseHookForTesting = nil
+            host.backgroundReadinessJavaScriptOverrideForTesting = nil
         }
 
         try await host.installBundledExtension(identifier: identifier)
 
         XCTAssertEqual(injectedFailureCount, 2)
-        XCTAssertEqual(successfulResponseCount, 1)
+        XCTAssertEqual(readinessAttempts, [1, 2, 3])
+        XCTAssertEqual(createdSurfaces.keys.sorted(), [1, 2, 3])
+        XCTAssertEqual(Set(createdSurfaces.values.map { ObjectIdentifier($0) }).count, 3)
+        XCTAssertEqual(deferredReleaseAttempts, [1, 2, 3])
+        XCTAssertEqual(responseHookAttempts, [3])
+        XCTAssertEqual(realReadinessProbeAttempts, [3])
+        host.backgroundReadinessSurfaceCreatedHookForTesting = nil
+        host.backgroundReadinessSurfaceDeferredReleaseHookForTesting = nil
         host.backgroundReadinessTransientFailureHookForTesting = nil
         host.backgroundReadinessResponseHookForTesting = nil
-        // Complete a real probe after the deterministic retry assertion so the
-        // test cannot leave an incompletely initialized background behind.
+        host.backgroundReadinessJavaScriptOverrideForTesting = nil
         try await host.setPrivateAccess(true, identifier: identifier)
         let context = try XCTUnwrap(host.installedContext(identifier: identifier))
         XCTAssertTrue(context.hasAccessToPrivateData)
@@ -2926,6 +3050,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 #endif
     }
 
+    // swiftlint:disable:next function_body_length
     func testUBOLNavigationReadinessCachesOnlySuccessfulRealmProbes() async throws {
 #if DEBUG || TESTING
         let profileFixture = try makeIsolatedHostProfile(prefix: "ubol_navigation_readiness")
@@ -3052,10 +3177,24 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         let uBlockIdentifier = FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
         let darkReaderIdentifier = FloorpNativeWebExtensionCatalog.darkReader.identifier
 
+        var uBlockProbeCount = 0
+        host.backgroundReadinessResponseHookForTesting = { identifier, _ in
+            guard identifier == uBlockIdentifier else { return nil }
+            uBlockProbeCount += 1
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        defer {
+            host.backgroundReadinessResponseHookForTesting = nil
+        }
+
         // Preserve this order: the regression required uBO to settle first,
         // then focus to move while a later blocker was completing.
         try await host.installBundledExtension(identifier: uBlockIdentifier)
         try await host.installBundledExtension(identifier: darkReaderIdentifier)
+        uBlockProbeCount = 0
 
         let targetManager = MockTabManager(windowUUID: WindowUUID())
         let targetTab = makeHostTestTab(
@@ -3088,15 +3227,6 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         }
         host.focus(windowUUID: targetManager.windowUUID, isPrivate: false)
 
-        var uBlockProbeCount = 0
-        host.backgroundReadinessResponseHookForTesting = { identifier, _ in
-            guard identifier == uBlockIdentifier else { return nil }
-            uBlockProbeCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
-        }
         var completedIdentifiers = [String]()
         var didMoveFocus = false
         host.navigationCandidateReadinessCompletedHookForTesting = { identifier, tab in
@@ -3107,7 +3237,6 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             host.focus(windowUUID: replacementManager.windowUUID, isPrivate: false)
         }
         defer {
-            host.backgroundReadinessResponseHookForTesting = nil
             host.navigationCandidateReadinessCompletedHookForTesting = nil
         }
 
@@ -3139,7 +3268,20 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         defer { FloorpNativeWebExtensionHost.remove(for: profile.localName()) }
         defer { profileFixture.cleanup() }
         let identifier = FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        var probeCount = 0
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+            guard hookIdentifier == identifier else { return nil }
+            probeCount += 1
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        defer {
+            host.backgroundReadinessResponseHookForTesting = nil
+        }
         try await host.installBundledExtension(identifier: identifier)
+        probeCount = 0
 
         let manager = MockTabManager(windowUUID: WindowUUID())
         let tab = makeHostTestTab(
@@ -3155,17 +3297,6 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         host.register(tabManager: manager)
         defer { host.unregister(windowUUID: manager.windowUUID) }
         host.focus(windowUUID: manager.windowUUID, isPrivate: false)
-
-        var probeCount = 0
-        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
-            guard hookIdentifier == identifier else { return nil }
-            probeCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
-        }
-        defer { host.backgroundReadinessResponseHookForTesting = nil }
 
         let action = MockNavigationAction(url: url, type: .linkActivated)
         let generation = host.beginNavigationPreparation(for: tab)
@@ -3220,6 +3351,18 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         defer { profileFixture.cleanup() }
         let uBlockIdentifier = FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
         let darkReaderIdentifier = FloorpNativeWebExtensionCatalog.darkReader.identifier
+        var probeCount = 0
+        host.backgroundReadinessResponseHookForTesting = { identifier, _ in
+            guard identifier == uBlockIdentifier else { return nil }
+            probeCount += 1
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        defer {
+            host.backgroundReadinessResponseHookForTesting = nil
+        }
         try await host.installBundledExtension(identifier: uBlockIdentifier)
         try await host.installBundledExtension(identifier: darkReaderIdentifier)
 
@@ -3249,15 +3392,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         let optionsPage = try XCTUnwrap(
             optionsNavigation.viewControllers.first as? FloorpNativeWebExtensionPageViewController
         )
-        var probeCount = 0
-        host.backgroundReadinessResponseHookForTesting = { identifier, _ in
-            guard identifier == uBlockIdentifier else { return nil }
-            probeCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
-        }
+        probeCount = 0
         var didCloseOptions = false
         host.navigationCandidateReadinessCompletedHookForTesting = { identifier, candidateTab in
             guard identifier == darkReaderIdentifier,
@@ -3267,7 +3402,6 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             optionsPage.prepareForHostTeardown()
         }
         defer {
-            host.backgroundReadinessResponseHookForTesting = nil
             host.navigationCandidateReadinessCompletedHookForTesting = nil
         }
 
@@ -3304,6 +3438,28 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         defer { FloorpNativeWebExtensionHost.remove(for: profile.localName()) }
         defer { profileFixture.cleanup() }
         let identifier = FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        var probeCount = 0
+        var probeRaceOptionsPage: FloorpNativeWebExtensionPageViewController?
+        var didInvalidateDuringProbe = false
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+            guard hookIdentifier == identifier else { return nil }
+            probeCount += 1
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        host.backgroundReadinessAttemptHookForTesting = { hookIdentifier in
+            guard hookIdentifier == identifier else { return }
+            guard !didInvalidateDuringProbe,
+                  let optionsPage = probeRaceOptionsPage else { return }
+            didInvalidateDuringProbe = true
+            optionsPage.prepareForHostTeardown()
+        }
+        defer {
+            host.backgroundReadinessResponseHookForTesting = nil
+            host.backgroundReadinessAttemptHookForTesting = nil
+        }
         try await host.installBundledExtension(identifier: identifier)
 
         let manager = MockTabManager(windowUUID: WindowUUID())
@@ -3333,30 +3489,14 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             optionsNavigation.viewControllers.first
                 as? FloorpNativeWebExtensionPageViewController
         )
-        var probeCount = 0
-        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
-            guard hookIdentifier == identifier else { return nil }
-            probeCount += 1
-            return [
-                "ready": true,
-                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
-            ]
-        }
+        probeRaceOptionsPage = optionsPage
+        probeCount = 0
         var navigationReadinessTimeouts = [UInt64]()
-        var didInvalidateDuringProbe = false
-        host.backgroundReadinessAttemptHookForTesting = { hookIdentifier in
-            guard hookIdentifier == identifier,
-                  !didInvalidateDuringProbe else { return }
-            didInvalidateDuringProbe = true
-            optionsPage.prepareForHostTeardown()
-        }
         host.navigationReadinessTimeoutHookForTesting = { hookIdentifier, timeout in
             guard hookIdentifier == identifier else { return }
             navigationReadinessTimeouts.append(timeout)
         }
         defer {
-            host.backgroundReadinessResponseHookForTesting = nil
-            host.backgroundReadinessAttemptHookForTesting = nil
             host.navigationReadinessTimeoutHookForTesting = nil
         }
 
@@ -6666,6 +6806,12 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
     // swiftlint:disable:next function_body_length
     func testBundledUBOLCatalogPackageIsVerifiedLoadsAndDeclaresDNRAndUI() async throws {
         let item = FloorpNativeWebExtensionCatalog.uBlockOriginLite
+        let errorDiagnostics: ([any Error]) -> String = { errors in
+            let details = errors.enumerated().map { index, error in
+                "\(index):type=\(type(of: error)) code=\((error as NSError).code)"
+            }.joined(separator: ";")
+            return "count=\(errors.count) \(details)"
+        }
         XCTAssertEqual(item.identifier, "floorp.bundled.ublock-origin-lite")
         XCTAssertEqual(item.expectedVersion, "2026.825.1619")
         XCTAssertEqual(
@@ -6690,7 +6836,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         XCTAssertEqual(webExtension.version, item.expectedVersion)
         XCTAssertTrue(
             webExtension.errors.isEmpty,
-            webExtension.errors.map(\.localizedDescription).joined(separator: "\n")
+            errorDiagnostics(webExtension.errors)
         )
         XCTAssertTrue(webExtension.requestedPermissions.contains(.declarativeNetRequest))
         XCTAssertTrue(webExtension.requestedPermissions.contains(.declarativeNetRequestFeedback))
@@ -6735,10 +6881,15 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             )
         }
         try controller.load(context)
+#if DEBUG || TESTING
+        let backgroundReadinessTimeout = FloorpNativeWebExtensionHost
+            .coldBackgroundReadinessTimeoutForTesting(identifier: item.identifier)
+#else
+        let backgroundReadinessTimeout = UInt64(240_000_000_000)
+#endif
         var retainedExtensionWebView: WKWebView?
         defer {
-            retainedExtensionWebView?.stopLoading()
-            retainedExtensionWebView?.navigationDelegate = nil
+            retainedExtensionWebView?.floorpTearDownDiagnosticWebViewIfSafe()
             FloorpWebExtensionTestRuntimeRetainer.retain(
                 controller: controller,
                 context: context,
@@ -6746,8 +6897,6 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 resourceRoot: temporaryRoot
             )
         }
-        try? await Task.sleep(nanoseconds: 500_000_000)
-
         XCTAssertTrue(context.isLoaded)
         let action = try XCTUnwrap(context.action(for: nil))
         // Popup presentation itself is exercised by the host and action-picker tests.
@@ -6757,35 +6906,110 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 
         do {
             let webViewConfiguration = try XCTUnwrap(context.webViewConfiguration)
+            let startupStageMessageHandler = FloorpUBOLStartupStageScriptMessageHandler()
+            let userContentController = webViewConfiguration.userContentController
+            userContentController.removeScriptMessageHandler(
+                forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+                contentWorld: .page
+            )
+            userContentController.add(
+                startupStageMessageHandler,
+                contentWorld: .page,
+                name: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName
+            )
+            defer {
+                userContentController.removeScriptMessageHandler(
+                    forName: FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName,
+                    contentWorld: .page
+                )
+                _ = startupStageMessageHandler
+            }
             let extensionWebView = WKWebView(frame: .zero, configuration: webViewConfiguration)
             retainedExtensionWebView = extensionWebView
             let navigation = FloorpWebExtensionNavigationWaiter()
-            try await navigation.load(
-                context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
-                in: extensionWebView
-            )
-            let runtime = try await extensionWebView.callAsyncJavaScript(
+            try await measureUBOLStartupStage(.readinessPageNavigation) {
+                try await navigation.load(
+                    context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
+                    in: extensionWebView
+                )
+            }
+            try await measureUBOLStartupStage(.backgroundContentLoad) {
+                try await loadBackgroundContent(in: context, strictCompletion: true)
+            }
+            let runtime: [String: Any]?
+            do {
+                let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+                    stage: .semanticReadinessJavaScript,
+                    identifier: item.identifier
+                )
+                defer { measurement?.finish() }
+                runtime = try await extensionWebView.floorpCallAsyncJavaScript(
                 """
+                const floorpStartupStartedAt = performance.now();
+                const floorpMarkStartupStage = (stage) => {
+                    try {
+                        window.webkit?.messageHandlers?.floorpUBOLStartupStage?.postMessage({
+                            stage,
+                            elapsedMilliseconds: Math.round(
+                                performance.now() - floorpStartupStartedAt
+                            ),
+                        });
+                    } catch {}
+                };
+                floorpMarkStartupStage('catalog-script-start');
                 const extension = await import(browser.runtime.getURL('js/ext.js'));
+                floorpMarkStartupStage('catalog-import-extension');
                 const config = await import(browser.runtime.getURL('js/config.js'));
+                floorpMarkStartupStage('catalog-import-config');
                 const debug = await import(browser.runtime.getURL('js/debug.js'));
-                const initialReadiness =
-                    await browser.runtime.sendMessage({ what: 'floorpReadiness' });
-                let reconciliation = { ready: true };
-                if (initialReadiness?.foregroundReconciliationRequired === true) {
+                floorpMarkStartupStage('catalog-import-debug');
+                const checkedReadiness = (response, settled = false) => {
+                    const valid = response instanceof Object &&
+                        (response.ready === true || response.ready === false) &&
+                        response.version === expectedVersion &&
+                        (!('foregroundReconciliationRequired' in response) ||
+                         response.foregroundReconciliationRequired === true ||
+                         response.foregroundReconciliationRequired === false);
+                    if ( !valid ) {
+                        throw new Error('Malformed uBO Lite readiness response');
+                    }
+                    if ( settled && (response.ready !== true ||
+                                     response.foregroundReconciliationRequired === true) ) {
+                        throw new Error('uBO Lite readiness did not settle');
+                    }
+                    return response;
+                };
+                const initialReadiness = checkedReadiness(
+                    await browser.runtime.sendMessage({ what: 'floorpReadiness' })
+                );
+                floorpMarkStartupStage('catalog-initial-readiness');
+                const reconciliationRequired =
+                    initialReadiness.foregroundReconciliationRequired === true;
+                if ( initialReadiness.ready !== !reconciliationRequired ) {
+                    throw new Error('uBO Lite initial readiness contradicts reconciliation state');
+                }
+                let reconciliation = null;
+                let readiness = initialReadiness;
+                if ( reconciliationRequired ) {
                     const module = await import(
                         browser.runtime.getURL('js/floorp-reconcile.js')
                     );
+                    floorpMarkStartupStage('catalog-import-reconcile');
                     const options = typeof initialReadiness.settingsRestoreId === 'string'
                         ? { settingsRestoreId: initialReadiness.settingsRestoreId }
                         : {};
-                    reconciliation = await module.reconcileProtection(options);
+                    reconciliation = checkedReadiness(
+                        await module.reconcileProtection(options),
+                        true
+                    );
+                    floorpMarkStartupStage('catalog-reconcile-protection');
+                    readiness = await browser.runtime.sendMessage({ what: 'floorpReadiness' });
                 }
-                const readiness = reconciliation?.ready === true
-                    ? await browser.runtime.sendMessage({ what: 'floorpReadiness' })
-                    : reconciliation;
+                readiness = checkedReadiness(readiness, true);
+                floorpMarkStartupStage('catalog-final-readiness');
                 const registeredContentScripts =
                     await browser.scripting.getRegisteredContentScripts();
+                floorpMarkStartupStage('catalog-registered-content-scripts');
                 return {
                     baseURL: browser.runtime.getURL(''),
                     flavor: extension.webextFlavor,
@@ -6793,13 +7017,20 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     strictBlockMode: config.defaultConfig.strictBlockMode,
                     registeredContentScriptIDs:
                         registeredContentScripts.map(script => script.id),
-                    readiness,
-                    reconciliation
+                    initialReady: initialReadiness.ready,
+                    initialVersion: initialReadiness.version,
+                    readinessReady: readiness.ready,
+                    readinessVersion: readiness.version,
+                    reconciliationReady: reconciliation === null ? null : reconciliation.ready,
+                    reconciliationVersion: reconciliation === null ? null : reconciliation.version,
+                    reconciliationRequired,
                 };
                 """,
-                arguments: [:],
-                contentWorld: .page
-            ) as? [String: Any]
+                arguments: ["expectedVersion": item.expectedVersion],
+                contentWorld: .page,
+                timeoutNanoseconds: backgroundReadinessTimeout
+                ) as? [String: Any]
+            }
             let runtimeResult = try XCTUnwrap(runtime)
             XCTAssertTrue(
                 (runtimeResult["baseURL"] as? String)?.hasPrefix("safari-web-extension:") == true
@@ -6807,33 +7038,36 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             XCTAssertEqual(runtimeResult["flavor"] as? String, "safari")
             XCTAssertEqual(runtimeResult["isSideloaded"] as? Bool, true)
             XCTAssertEqual(runtimeResult["strictBlockMode"] as? Bool, false)
-            let reconciliation = try XCTUnwrap(
-                runtimeResult["reconciliation"] as? [String: Any]
+
+            XCTAssertEqual(runtimeResult["initialVersion"] as? String, item.expectedVersion)
+            let initialReconciliationRequired = try XCTUnwrap(
+                runtimeResult["reconciliationRequired"] as? Bool
             )
-            XCTAssertEqual(
-                reconciliation["ready"] as? Bool,
-                true,
-                String(describing: reconciliation)
-            )
-            let readiness = try XCTUnwrap(runtimeResult["readiness"] as? [String: Any])
-            XCTAssertEqual(
-                readiness["ready"] as? Bool,
-                true,
-                String(describing: readiness)
-            )
+            XCTAssertEqual(runtimeResult["initialReady"] as? Bool, !initialReconciliationRequired)
+            if initialReconciliationRequired {
+                XCTAssertEqual(runtimeResult["reconciliationReady"] as? Bool, true)
+                XCTAssertEqual(runtimeResult["reconciliationVersion"] as? String, item.expectedVersion)
+            } else {
+                let reconciliationReady = runtimeResult["reconciliationReady"]
+                let reconciliationVersion = runtimeResult["reconciliationVersion"]
+                XCTAssertTrue(reconciliationReady == nil || reconciliationReady is NSNull)
+                XCTAssertTrue(reconciliationVersion == nil || reconciliationVersion is NSNull)
+            }
+            XCTAssertEqual(runtimeResult["readinessReady"] as? Bool, true)
+            XCTAssertEqual(runtimeResult["readinessVersion"] as? String, item.expectedVersion)
+
             let registeredContentScriptIDs = try XCTUnwrap(
                 runtimeResult["registeredContentScriptIDs"] as? [String]
             )
             XCTAssertTrue(
                 registeredContentScriptIDs.contains("floorp-safari-registration-sentinel")
             )
-            extensionWebView.stopLoading()
-            extensionWebView.navigationDelegate = nil
+            extensionWebView.floorpTearDownDiagnosticWebViewIfSafe()
             withExtendedLifetime(navigation) {}
         }
         XCTAssertTrue(
             context.errors.isEmpty,
-            context.errors.map(\.localizedDescription).joined(separator: "\n")
+            errorDiagnostics(context.errors)
         )
         withExtendedLifetime(retainedExtensionWebView) {}
     }
@@ -6896,7 +7130,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             context.webViewConfiguration?.webExtensionController
         )
         let extensionWebView = try await makeUBOLDeveloperModePage(context: context)
-        defer { extensionWebView.stopLoading() }
+        defer { extensionWebView.floorpTearDownDiagnosticWebViewIfSafe() }
 
         try await exerciseBundledUBOLPopupRouteCloseRace(
             sourceTab: normalSource,
@@ -7092,7 +7326,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         try await host.installBundledExtension(identifier: item.identifier)
         let context = try XCTUnwrap(host.installedContext(identifier: item.identifier))
         let webView = try await makeUBOLDeveloperModePage(context: context)
-        defer { webView.stopLoading() }
+        defer { webView.floorpTearDownDiagnosticWebViewIfSafe() }
         let raw = try await webView.floorpCallAsyncJavaScript(
             """
             const compat = await import(browser.runtime.getURL('js/ext-compat.js'));
@@ -7363,7 +7597,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         try await host.setPrivateAccess(true, identifier: item.identifier)
         let context = try XCTUnwrap(host.installedContext(identifier: item.identifier))
         let setupWebView = try await makeUBOLDeveloperModePage(context: context)
-        defer { setupWebView.stopLoading() }
+        defer { setupWebView.floorpTearDownDiagnosticWebViewIfSafe() }
         let setup = try await setupWebView.floorpCallAsyncJavaScript(
             """
             const modeManager = await import(browser.runtime.getURL('js/mode-manager.js'));
@@ -7943,6 +8177,10 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         var userRuleSnapshot: [String: Any]?
         var userRuleRestoreOperation = "setup"
         do {
+            let userRuleSetupStarted = floorpNativeWebExtensionStageStart(
+                "production-host",
+                "user-rule-setup"
+            )
             let setup = try await optionsWebView.floorpCallAsyncJavaScript(
                 """
                 const backup = await import(browser.runtime.getURL('js/backup-restore.js'));
@@ -7972,8 +8210,17 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 setupState["originalRules"] as? [[String: Any]] ?? []
             let documentToken = try XCTUnwrap(setupState["documentToken"] as? String)
             userRuleSnapshot = snapshot
+            floorpNativeWebExtensionStageEnd(
+                "production-host",
+                "user-rule-setup",
+                startedAt: userRuleSetupStarted
+            )
 
             userRuleRestoreOperation = "inactive"
+            let inactiveStarted = floorpNativeWebExtensionStageStart(
+                "production-host",
+                "user-rule-inactive"
+            )
             let inactive = try await optionsWebView.floorpCallAsyncJavaScript(
                 """
                 if (
@@ -8014,8 +8261,17 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 timeoutNanoseconds: 90_000_000_000
             ) as? [String: Any]
             let inactiveState = try XCTUnwrap(inactive)
+            floorpNativeWebExtensionStageEnd(
+                "production-host",
+                "user-rule-inactive",
+                startedAt: inactiveStarted
+            )
 
             userRuleRestoreOperation = "active"
+            let activeStarted = floorpNativeWebExtensionStageStart(
+                "production-host",
+                "user-rule-active"
+            )
             let active = try await optionsWebView.floorpCallAsyncJavaScript(
                 """
                 if (
@@ -8065,8 +8321,17 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 timeoutNanoseconds: 90_000_000_000
             ) as? [String: Any]
             let activeState = try XCTUnwrap(active)
+            floorpNativeWebExtensionStageEnd(
+                "production-host",
+                "user-rule-active",
+                startedAt: activeStarted
+            )
 
             userRuleRestoreOperation = "final restore"
+            let finalRestoreStarted = floorpNativeWebExtensionStageStart(
+                "production-host",
+                "user-rule-final-restore"
+            )
             let restored = try await optionsWebView.floorpCallAsyncJavaScript(
                 """
                 if (
@@ -8113,13 +8378,20 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 timeoutNanoseconds: 90_000_000_000
             ) as? [String: Any]
             let restoredState = try XCTUnwrap(restored)
+            floorpNativeWebExtensionStageEnd(
+                "production-host",
+                "user-rule-final-restore",
+                startedAt: finalRestoreStarted
+            )
 
             userRuleDraftRoundTrip = inactiveState
                 .merging(activeState) { _, new in new }
                 .merging(restoredState) { _, new in new }
         } catch {
             let operationError = error
-            if let userRuleSnapshot {
+            if !FloorpNativeWebExtensionProcessLifetimeWebViewRegistry.mustPreserve(
+                optionsWebView
+            ), let userRuleSnapshot {
                 _ = try? await optionsWebView.floorpCallAsyncJavaScript(
                     """
                     const backup = await import(
@@ -8587,6 +8859,16 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             const manager = await import(browser.runtime.getURL('js/filter-manager.js'));
             const ui = await import(browser.runtime.getURL('js/filter-manager-ui.js'));
             const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+            const waitForHostnameEditor = async hostname => {
+                const selector = `li.hostname[data-ugly="${hostname}"] span.hostname`;
+                const startedAt = performance.now();
+                while (performance.now() - startedAt < 25000) {
+                    const target = document.querySelector(selector);
+                    if (target) { return target; }
+                    await delay(50);
+                }
+                throw new Error('Timed out waiting for custom-filter hostname editor');
+            };
             const entries = async () => new Map(
                 await ext.sendMessage({ what: 'getAllCustomFilters' })
             );
@@ -8640,11 +8922,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             document.querySelector(
                 '#dashboard-nav .tabButton[data-pane="filters"]'
             ).click();
-            await delay(400);
-            let hostnameTarget = document.querySelector(
-                `li.hostname[data-ugly="${uiOldHostname}"] span.hostname`
-            );
-            if (!hostnameTarget) { throw new Error('Missing custom-filter hostname editor'); }
+            let hostnameTarget = await waitForHostnameEditor(uiOldHostname);
             hostnameTarget.textContent = uiNewHostname;
             let uiError = '';
             try {
@@ -8661,9 +8939,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             const committingCleared = document.body.classList.contains('committing') === false;
             const visibleError = document.querySelector('#runtimeError')?.textContent || '';
             const uiOldRetained = afterUIFailure.get(uiOldHostname)?.includes(selector) === true;
-            hostnameTarget = document.querySelector(
-                `li.hostname[data-ugly="${uiOldHostname}"] span.hostname`
-            );
+            hostnameTarget = await waitForHostnameEditor(uiOldHostname);
             hostnameTarget.textContent = uiNewHostname;
             const uiRetry = await ui.onHostnameChanged(
                 hostnameTarget,
@@ -9101,7 +9377,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         let extensionConfiguration = try XCTUnwrap(context.webViewConfiguration)
         let extensionController = try XCTUnwrap(extensionConfiguration.webExtensionController)
         let extensionWebView = WKWebView(frame: .zero, configuration: extensionConfiguration)
-        defer { extensionWebView.stopLoading() }
+        defer { extensionWebView.floorpTearDownDiagnosticWebViewIfSafe() }
         let navigation = FloorpWebExtensionNavigationWaiter()
         try await navigation.load(
             context.baseURL.appendingPathComponent("ui/options/index.html"),
@@ -9170,6 +9446,18 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
         manager.selectedTab = source
 
+#if DEBUG || TESTING
+        host.backgroundReadinessResponseHookForTesting = { hookIdentifier, _ in
+            guard hookIdentifier == FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier else {
+                return nil
+            }
+            return [
+                "ready": true,
+                "version": FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            ]
+        }
+        defer { host.backgroundReadinessResponseHookForTesting = nil }
+#endif
         try await host.installBundledExtension(
             identifier: FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
         )
@@ -10427,7 +10715,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
 
         let extensionConfiguration = try XCTUnwrap(context.webViewConfiguration)
         let extensionWebView = WKWebView(frame: .zero, configuration: extensionConfiguration)
-        defer { extensionWebView.stopLoading() }
+        defer { extensionWebView.floorpTearDownDiagnosticWebViewIfSafe() }
         let navigation = FloorpWebExtensionNavigationWaiter()
         try await navigation.load(
             context.baseURL.appendingPathComponent("ui/options/index.html"),
@@ -10672,16 +10960,57 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
     }
 
-    private func loadBackgroundContent(in context: WKWebExtensionContext) async throws {
+    private func measureUBOLStartupStage<StageResult>(
+        _ stage: FloorpNativeWebExtensionStartupStage,
+        operation: () async throws -> StageResult
+    ) async rethrows -> StageResult {
+        let measurement = FloorpNativeWebExtensionStartupStageMeasurement(
+            stage: stage,
+            identifier: FloorpNativeWebExtensionCatalog.uBlockOriginLite.identifier
+        )
+        defer { measurement?.finish() }
+        return try await operation()
+    }
+
+    private func floorpNativeWebExtensionStageStart(
+        _ scope: String,
+        _ stage: String
+    ) -> UInt64 {
+        print("FLOORP_NWE_STAGE scope=\(scope) stage=\(stage)-start")
+        return DispatchTime.now().uptimeNanoseconds
+    }
+
+    private func floorpNativeWebExtensionStageEnd(
+        _ scope: String,
+        _ stage: String,
+        startedAt: UInt64
+    ) {
+        let milliseconds = (DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+        print("FLOORP_NWE_STAGE scope=\(scope) stage=\(stage)-complete milliseconds=\(milliseconds)")
+    }
+
+    private func loadBackgroundContent(
+        in context: WKWebExtensionContext,
+        strictCompletion: Bool = false
+    ) async throws {
         let loaded = expectation(description: "WebExtension background content loaded")
+        var didComplete = false
         var backgroundError: (any Error)?
         context.loadBackgroundContent { error in
+            didComplete = true
             backgroundError = error
             loaded.fulfill()
         }
         await fulfillment(of: [loaded], timeout: 15)
         if let backgroundError {
             throw backgroundError
+        }
+        if strictCompletion {
+            guard didComplete else {
+                throw FloorpNativeWebExtensionError.unsupportedOperation(
+                    "WebExtension background content load timed out"
+                )
+            }
         }
     }
 
@@ -10818,22 +11147,39 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
     ) async throws -> WKWebView {
         var lastError: (any Error)?
         for _ in 0..<3 {
-            try await loadBackgroundContent(in: context)
-            let template = try XCTUnwrap(context.webViewConfiguration)
-            let configuration = try XCTUnwrap(
-                template.copy() as? WKWebViewConfiguration
-            )
-            FloorpNativeWebExtensionHost.configureExtensionSurface(
-                configuration,
-                websiteDataStore: .default(),
-                isPrivate: false
-            )
+            let configuration = try makeUBOLDeveloperModePageConfiguration(context: context)
             let webView = WKWebView(frame: .zero, configuration: configuration)
             let navigation = FloorpWebExtensionNavigationWaiter()
             do {
+                let navigationStarted = floorpNativeWebExtensionStageStart(
+                    "ubol-developer-page",
+                    "navigation"
+                )
                 try await navigation.load(
                     context.baseURL.appendingPathComponent("web_accessible_resources/noop.html"),
                     in: webView
+                )
+                floorpNativeWebExtensionStageEnd(
+                    "ubol-developer-page",
+                    "navigation",
+                    startedAt: navigationStarted
+                )
+
+                let backgroundStarted = floorpNativeWebExtensionStageStart(
+                    "ubol-developer-page",
+                    "background-load"
+                )
+                try await loadBackgroundContent(in: context)
+                floorpNativeWebExtensionStageEnd(
+                    "ubol-developer-page",
+                    "background-load",
+                    startedAt: backgroundStarted
+                )
+
+                try await waitForUBOLDeveloperModeReadiness(in: webView)
+                let developerModeStarted = floorpNativeWebExtensionStageStart(
+                    "ubol-developer-page",
+                    "developer-mode"
                 )
                 let enabled = try await webView.floorpCallAsyncJavaScript(
                     """
@@ -10845,6 +11191,11 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                     contentWorld: .page,
                     timeoutNanoseconds: 10_000_000_000
                 ) as? Bool
+                floorpNativeWebExtensionStageEnd(
+                    "ubol-developer-page",
+                    "developer-mode",
+                    startedAt: developerModeStarted
+                )
                 if enabled == true {
                     withExtendedLifetime(navigation) {}
                     return webView
@@ -10854,13 +11205,79 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 )
             } catch {
                 lastError = error
+                webView.navigationDelegate = nil
+                if FloorpNativeWebExtensionProcessLifetimeWebViewRegistry.mustPreserve(webView) {
+                    throw error
+                }
+                webView.stopLoading()
             }
-            webView.stopLoading()
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         throw lastError ?? FloorpNativeWebExtensionError.unsupportedOperation(
             "uBO Lite Developer mode page"
         )
+    }
+
+    private func makeUBOLDeveloperModePageConfiguration(
+        context: WKWebExtensionContext
+    ) throws -> WKWebViewConfiguration {
+        let template = try XCTUnwrap(context.webViewConfiguration)
+        let configuration = try XCTUnwrap(
+            template.copy() as? WKWebViewConfiguration
+        )
+        FloorpNativeWebExtensionHost.configureExtensionSurface(
+            configuration,
+            websiteDataStore: .default(),
+            isPrivate: false
+        )
+        return configuration
+    }
+
+    private func waitForUBOLDeveloperModeReadiness(in webView: WKWebView) async throws {
+        let readinessStarted = floorpNativeWebExtensionStageStart(
+            "ubol-developer-page",
+            "background-readiness"
+        )
+        let readinessResult = try await webView.floorpCallAsyncJavaScript(
+            """
+            const initial = await browser.runtime.sendMessage({ what: 'floorpReadiness' });
+            if ( initial?.foregroundReconciliationRequired !== true ) {
+                return { readiness: initial, foregroundReconciled: false };
+            }
+            const module = await import(browser.runtime.getURL('js/floorp-reconcile.js'));
+            const options = typeof initial.settingsRestoreId === 'string'
+                ? { settingsRestoreId: initial.settingsRestoreId }
+                : {};
+            const reconciled = await module.reconcileProtection(options);
+            if ( reconciled?.ready !== true ) {
+                return { readiness: reconciled, foregroundReconciled: true };
+            }
+            const readiness = await browser.runtime.sendMessage({ what: 'floorpReadiness' });
+            return { readiness, foregroundReconciled: true };
+            """,
+            contentWorld: .page
+        ) as? [String: Any]
+        floorpNativeWebExtensionStageEnd(
+            "ubol-developer-page",
+            "background-readiness",
+            startedAt: readinessStarted
+        )
+        let readiness = readinessResult?["readiness"] as? [String: Any]
+        guard readiness?["ready"] as? Bool == true,
+              readiness?["version"] as? String
+                == FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion,
+              readiness?["foregroundReconciliationRequired"] as? Bool != true else {
+            let readinessIsTyped = readiness != nil
+            let readinessIsReady = readiness?["ready"] as? Bool == true
+            let readinessVersionMatches = readiness?["version"] as? String
+                == FloorpNativeWebExtensionCatalog.uBlockOriginLite.expectedVersion
+            let reconciliationStillRequired = readiness?["foregroundReconciliationRequired"] as? Bool == true
+            throw FloorpNativeWebExtensionError.unsupportedOperation(
+                "uBO Lite background readiness did not settle: typed=\(readinessIsTyped) "
+                    + "ready=\(readinessIsReady) versionMatches=\(readinessVersionMatches) "
+                    + "reconciliationRequired=\(reconciliationStillRequired)"
+            )
+        }
     }
 
     private func topologyProbeState(
