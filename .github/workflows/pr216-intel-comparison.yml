@@ -59,7 +59,8 @@ jobs:
           if [[ "$cpu_vendor" == "GenuineIntel" && ( "$translated_status" -ne 0 || -z "$translated" ) ]]; then
             translated=0
           fi
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$machine" != "x86_64" || "$hardware" != "x86_64" || "$cpu_vendor" != "GenuineIntel" || "$translated" != "0" ]]; then
             echo "::error::PR216 Intel comparison requires a native x86_64 Intel runner without Rosetta translation"
             printf 'PR216_INTEL_COMPARISON stage=runner-verify category=error operation_class=runner elapsed_ms=%s status=failed error_class=non-native-intel machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'               "$elapsed_ms" "${machine:-unavailable}" "${hardware:-unavailable}" "${cpu_vendor:-unavailable}" "${translated:-unavailable}"
@@ -81,7 +82,8 @@ jobs:
           python3 scripts/ci/prepare-pr216-diagnostics.py --repository-root "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/pr216-diagnostics-preparation.json" >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 || ! -s "$RUNNER_TEMP/pr216-diagnostics-preparation.json" ]]; then
             echo "::error::PR216 diagnostics preparation failed (error_class=diagnostics-exit)"
             printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=error operation_class=diagnostics-preparation elapsed_ms=%s status=failed error_class=diagnostics-exit\n' "$elapsed_ms"
@@ -147,7 +149,8 @@ jobs:
             fi
           done
 
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           validation_error_class=none
           if [[ "$unittest_status" -ne 0 ]]; then
             validation_error_class=native-webextensions-tests
@@ -174,7 +177,9 @@ jobs:
 
           fail_runtime() {
             local error_class="$1"
-            local elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            local end_ms elapsed_ms
+            end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+            elapsed_ms=$(( end_ms - started_ms ))
             echo "::error::PR216 runtime preparation failed (error_class=$error_class)"
             printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=error operation_class=runtime-preparation elapsed_ms=%s status=failed error_class=%s\n'               "$elapsed_ms" "$error_class"
             exit 1
@@ -288,7 +293,8 @@ jobs:
           [[ "$runtime_reclaim_complete" == "1" ]] || fail_runtime runtime-reclaim-timeout
           runtime_reclaim_free_after_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
           [[ "$runtime_reclaim_free_after_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-after
-          runtime_reclaim_elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          runtime_reclaim_elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=runtime-reclaim category=complete operation_class=runtime-preparation elapsed_ms=%s status=complete reclaimed_count=%s free_before_kb=%s free_after_kb=%s\n' \
               "$runtime_reclaim_elapsed_ms" "$runtime_reclaim_count" "$runtime_reclaim_free_before_kb" "$runtime_reclaim_free_after_kb"
 
@@ -410,7 +416,8 @@ jobs:
           cat >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt" <<EOF
           PR216_INTEL_RUNNER_FINGERPRINT macos_version=$macos_version machine=x86_64 rosetta_translated=0 xcode_version=$WEBEXTENSION_XCODE_VERSION xcode_build=$WEBEXTENSION_XCODE_BUILD runtime_ios=$TARGET_RUNTIME_OS runtime_build=$TARGET_RUNTIME_BUILD simulator_arch=x86_64
           EOF
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=complete operation_class=runtime-preparation elapsed_ms=%s status=passed runtime_ios=%s runtime_build=%s\n'             "$elapsed_ms" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD"
 
       - name: Bootstrap generated sources
@@ -423,7 +430,8 @@ jobs:
           CI=true ./bootstrap.sh firefox >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 bootstrap failed (error_class=bootstrap-exit)"
             printf 'PR216_INTEL_COMPARISON stage=bootstrap category=error operation_class=bootstrap elapsed_ms=%s status=failed error_class=bootstrap-exit\n' "$elapsed_ms"
@@ -441,7 +449,8 @@ jobs:
           xcodebuild -resolvePackageDependencies             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -onlyUsePackageVersionsFromResolvedFile             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 Swift package resolution failed (error_class=package-resolve-exit)"
             printf 'PR216_INTEL_COMPARISON stage=package-resolve category=error operation_class=package-resolve elapsed_ms=%s status=failed error_class=package-resolve-exit\n' "$elapsed_ms"
@@ -462,12 +471,14 @@ jobs:
           set -e
           awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null || true
           if [[ "$command_status" -ne 0 ]] || ! grep -Fq "id:$INITIAL_SIMULATOR_ID" "$eligible_log"; then
-            elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+            elapsed_ms=$(( end_ms - started_ms ))
             echo "::error::PR216 initial simulator destination is unavailable (error_class=destination-unavailable)"
             printf 'PR216_INTEL_COMPARISON stage=destination-verify category=error operation_class=simulator-create elapsed_ms=%s status=failed error_class=destination-unavailable\n' "$elapsed_ms"
             exit 1
           fi
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=destination-verify category=complete operation_class=simulator-create elapsed_ms=%s status=passed\n' "$elapsed_ms"
 
       - name: Build for testing once
@@ -480,7 +491,8 @@ jobs:
           xcodebuild build-for-testing -quiet             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -configuration "$CONFIGURATION"             -destination "$INITIAL_DESTINATION"             -testPlan FloorpCI             -derivedDataPath "$RUNNER_TEMP/DerivedData"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             -skipMacroValidation             COMPILER_INDEX_STORE_ENABLE=NO             CODE_SIGN_IDENTITY=             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 build-for-testing failed (error_class=build-xcodebuild-exit)"
             printf 'PR216_INTEL_COMPARISON stage=build category=error operation_class=build elapsed_ms=%s status=failed error_class=build-xcodebuild-exit xcodebuild_status=%s\n'               "$elapsed_ms" "$command_status"
@@ -766,7 +778,9 @@ jobs:
               fi
             fi
 
-            local elapsed_ms=$(( "$(now_ms)" - started_ms ))
+            local end_ms elapsed_ms
+            end_ms="$(now_ms)"
+            elapsed_ms=$(( end_ms - started_ms ))
             printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
           }
@@ -913,7 +927,8 @@ jobs:
           if [[ "$cpu_vendor" == "GenuineIntel" && ( "$translated_status" -ne 0 || -z "$translated" ) ]]; then
             translated=0
           fi
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$machine" != "x86_64" || "$hardware" != "x86_64" || "$cpu_vendor" != "GenuineIntel" || "$translated" != "0" ]]; then
             echo "::error::PR216 Intel comparison requires a native x86_64 Intel runner without Rosetta translation"
             printf 'PR216_INTEL_COMPARISON stage=runner-verify category=error operation_class=runner elapsed_ms=%s status=failed error_class=non-native-intel machine=%s hardware=%s cpu_vendor=%s rosetta_translated=%s\n'               "$elapsed_ms" "${machine:-unavailable}" "${hardware:-unavailable}" "${cpu_vendor:-unavailable}" "${translated:-unavailable}"
@@ -935,7 +950,8 @@ jobs:
           python3 scripts/ci/prepare-pr216-diagnostics.py --repository-root "$GITHUB_WORKSPACE" --report "$RUNNER_TEMP/pr216-diagnostics-preparation.json" >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 || ! -s "$RUNNER_TEMP/pr216-diagnostics-preparation.json" ]]; then
             echo "::error::PR216 diagnostics preparation failed (error_class=diagnostics-exit)"
             printf 'PR216_INTEL_COMPARISON stage=diagnostics-preparation category=error operation_class=diagnostics-preparation elapsed_ms=%s status=failed error_class=diagnostics-exit\n' "$elapsed_ms"
@@ -1001,7 +1017,8 @@ jobs:
             fi
           done
 
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           validation_error_class=none
           if [[ "$unittest_status" -ne 0 ]]; then
             validation_error_class=native-webextensions-tests
@@ -1028,7 +1045,9 @@ jobs:
 
           fail_runtime() {
             local error_class="$1"
-            local elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            local end_ms elapsed_ms
+            end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+            elapsed_ms=$(( end_ms - started_ms ))
             echo "::error::PR216 runtime preparation failed (error_class=$error_class)"
             printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=error operation_class=runtime-preparation elapsed_ms=%s status=failed error_class=%s\n'               "$elapsed_ms" "$error_class"
             exit 1
@@ -1142,7 +1161,8 @@ jobs:
           [[ "$runtime_reclaim_complete" == "1" ]] || fail_runtime runtime-reclaim-timeout
           runtime_reclaim_free_after_kb="$(df -Pk "$RUNNER_TEMP" 2>/dev/null | awk 'NR == 2 { print $4 }')"
           [[ "$runtime_reclaim_free_after_kb" =~ ^[0-9]+$ ]] || fail_runtime runtime-reclaim-disk-after
-          runtime_reclaim_elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          runtime_reclaim_elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=runtime-reclaim category=complete operation_class=runtime-preparation elapsed_ms=%s status=complete reclaimed_count=%s free_before_kb=%s free_after_kb=%s\n' \
               "$runtime_reclaim_elapsed_ms" "$runtime_reclaim_count" "$runtime_reclaim_free_before_kb" "$runtime_reclaim_free_after_kb"
 
@@ -1264,7 +1284,8 @@ jobs:
           cat >"$RUNNER_TEMP/pr216-intel-${JOB_KEY}-runner-fingerprint.txt" <<EOF
           PR216_INTEL_RUNNER_FINGERPRINT macos_version=$macos_version machine=x86_64 rosetta_translated=0 xcode_version=$WEBEXTENSION_XCODE_VERSION xcode_build=$WEBEXTENSION_XCODE_BUILD runtime_ios=$TARGET_RUNTIME_OS runtime_build=$TARGET_RUNTIME_BUILD simulator_arch=x86_64
           EOF
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=runtime-preparation category=complete operation_class=runtime-preparation elapsed_ms=%s status=passed runtime_ios=%s runtime_build=%s\n'             "$elapsed_ms" "$TARGET_RUNTIME_OS" "$TARGET_RUNTIME_BUILD"
 
       - name: Bootstrap generated sources
@@ -1277,7 +1298,8 @@ jobs:
           CI=true ./bootstrap.sh firefox >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 bootstrap failed (error_class=bootstrap-exit)"
             printf 'PR216_INTEL_COMPARISON stage=bootstrap category=error operation_class=bootstrap elapsed_ms=%s status=failed error_class=bootstrap-exit\n' "$elapsed_ms"
@@ -1295,7 +1317,8 @@ jobs:
           xcodebuild -resolvePackageDependencies             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -onlyUsePackageVersionsFromResolvedFile             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 Swift package resolution failed (error_class=package-resolve-exit)"
             printf 'PR216_INTEL_COMPARISON stage=package-resolve category=error operation_class=package-resolve elapsed_ms=%s status=failed error_class=package-resolve-exit\n' "$elapsed_ms"
@@ -1316,12 +1339,14 @@ jobs:
           set -e
           awk '/Ineligible destinations for/{exit} {print}' "$destination_log" > "$eligible_log" 2>/dev/null || true
           if [[ "$command_status" -ne 0 ]] || ! grep -Fq "id:$INITIAL_SIMULATOR_ID" "$eligible_log"; then
-            elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+            end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+            elapsed_ms=$(( end_ms - started_ms ))
             echo "::error::PR216 initial simulator destination is unavailable (error_class=destination-unavailable)"
             printf 'PR216_INTEL_COMPARISON stage=destination-verify category=error operation_class=simulator-create elapsed_ms=%s status=failed error_class=destination-unavailable\n' "$elapsed_ms"
             exit 1
           fi
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           printf 'PR216_INTEL_COMPARISON stage=destination-verify category=complete operation_class=simulator-create elapsed_ms=%s status=passed\n' "$elapsed_ms"
 
       - name: Build for testing once
@@ -1334,7 +1359,8 @@ jobs:
           xcodebuild build-for-testing -quiet             -project "$PROJECT_PATH"             -scheme "$SCHEME"             -configuration "$CONFIGURATION"             -destination "$INITIAL_DESTINATION"             -testPlan FloorpCI             -derivedDataPath "$RUNNER_TEMP/DerivedData"             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"             -disableAutomaticPackageResolution             -onlyUsePackageVersionsFromResolvedFile             -skipMacroValidation             COMPILER_INDEX_STORE_ENABLE=NO             CODE_SIGN_IDENTITY=             CODE_SIGNING_REQUIRED=NO             CODE_SIGNING_ALLOWED=NO             >"$log_path" 2>&1
           command_status=$?
           set -e
-          elapsed_ms=$(( "$(python3 -c 'import time; print(int(time.time() * 1000))')" - started_ms ))
+          end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
+          elapsed_ms=$(( end_ms - started_ms ))
           if [[ "$command_status" -ne 0 ]]; then
             echo "::error::PR216 build-for-testing failed (error_class=build-xcodebuild-exit)"
             printf 'PR216_INTEL_COMPARISON stage=build category=error operation_class=build elapsed_ms=%s status=failed error_class=build-xcodebuild-exit xcodebuild_status=%s\n'               "$elapsed_ms" "$command_status"
@@ -1620,7 +1646,9 @@ jobs:
               fi
             fi
 
-            local elapsed_ms=$(( "$(now_ms)" - started_ms ))
+            local end_ms elapsed_ms
+            end_ms="$(now_ms)"
+            elapsed_ms=$(( end_ms - started_ms ))
             printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
           }
