@@ -574,7 +574,9 @@ jobs:
               "restore-interrupted-reconcile|restore-apply|restore-commit|"
               "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
               "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
-              "reconcile-dnr|reconcile-finalize|keepalive-catalog-reconcile-protection|"
+              "reconcile-dnr|reconcile-dnr-read|reconcile-dnr-mutation|"
+              "reconcile-dnr-verification|reconcile-dnr-match|reconcile-finalize|"
+              "keepalive-catalog-reconcile-protection|"
               "keepalive-user-rule-final-restore"
           )
           operation_classes = (
@@ -589,12 +591,25 @@ jobs:
               r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
           )
           counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          dnr_stages = (
+              "reconcile-dnr",
+              "reconcile-dnr-read",
+              "reconcile-dnr-mutation",
+              "reconcile-dnr-verification",
+              "reconcile-dnr-match",
+          )
           with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
               sys.argv[2], "w", encoding="utf-8"
           ) as output:
               for line in source:
                   match = marker.search(line)
                   if match:
+                      if (
+                          match.group(1) in dnr_stages
+                          and match.group(2) == "error"
+                          and match.group(3) != "reconcile-dnr"
+                      ):
+                          continue
                       safe = "FLOORP_UBOL_STARTUP_STAGE stage=" + match.group(1)
                       if match.group(2) is not None:
                           safe += " category=" + match.group(2)
@@ -682,12 +697,15 @@ jobs:
             local checker_stderr="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stderr"
             local export_error="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export.log"
             local evidence_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-safe-evidence.txt"
+            local xcodebuild_status=255
             local xcodebuild_status_text=na
             local result_text=unavailable
             local test_status=infrastructure
             local error_class=simulator-preparation
             local marker_count=0
             local keepalive_marker_count=0
+            local classification_output classification_line candidate_class candidate_source
+            local failure_class failure_class_source
 
             if prepare_simulator "$arm" "$use_initial"; then
               local command=(
@@ -778,11 +796,48 @@ jobs:
               fi
             fi
 
+            failure_class="none"
+            failure_class_source="not-applicable"
+            if [[ "$test_status" != "passed" ]]; then
+              failure_class="unknown"
+              failure_class_source="none"
+              classification_output="$(
+                python3 scripts/ci/classify-pr216-arm-failure.py \
+                  --results "$results_path" \
+                  --log "$log_path" \
+                  --evidence "$evidence_path" \
+                  --test "${test_identifier}()" \
+                  --xcodebuild-status "$xcodebuild_status" \
+                  --result "$result_text" \
+                  --error-class "$error_class" \
+                  --marker-count "$marker_count" \
+                  --keepalive-marker-count "$keepalive_marker_count" \
+                2>/dev/null || true
+              )"
+              classification_line="${classification_output%%$'\n'*}"
+              case "$classification_line" in
+                failure_class=*" classification_source="*)
+                  candidate_class="${classification_line#failure_class=}"
+                  candidate_class="${candidate_class%% classification_source=*}"
+                  candidate_source="${classification_line##* classification_source=}"
+                  case "$candidate_class" in
+                    none|timeout|assertion|process-crash|js-timeout|restore-failure|rollback-failure|missing-evidence|unknown)
+                      failure_class="$candidate_class"
+                      ;;
+                  esac
+                  case "$candidate_source" in
+                    not-applicable|status|evidence|xcresult|log|none)
+                      failure_class_source="$candidate_source"
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             local end_ms elapsed_ms
             end_ms="$(now_ms)"
             elapsed_ms=$(( end_ms - started_ms ))
-            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
+            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s failure_class=%s failure_classification_source=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_class_source"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_class_source"               >> "$results_manifest"
           }
 
           if [[ "$COMPARISON_MODE" == "catalog" ]]; then
@@ -856,7 +911,7 @@ jobs:
           passed_count=0
           failed_count=0
           if [[ -f "$results_manifest" ]]; then
-            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count; do
+            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count failure_class failure_classification_source extra; do
               [[ -n "$arm" ]] || continue
               total_count=$((total_count + 1))
               if [[ "$status" == "passed" ]]; then
@@ -864,7 +919,7 @@ jobs:
               else
                 failed_count=$((failed_count + 1))
               fi
-              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count"
+              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s failure_class=%s failure_classification_source=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_classification_source"
             done < "$results_manifest"
           fi
           printf 'PR216_INTEL_COMPARISON stage=evidence-summary category=complete operation_class=summary elapsed_ms=0 status=complete total_count=%s passed_count=%s not_passed_count=%s\n'             "$total_count" "$passed_count" "$failed_count"
@@ -1442,7 +1497,9 @@ jobs:
               "restore-interrupted-reconcile|restore-apply|restore-commit|"
               "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
               "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
-              "reconcile-dnr|reconcile-finalize|keepalive-catalog-reconcile-protection|"
+              "reconcile-dnr|reconcile-dnr-read|reconcile-dnr-mutation|"
+              "reconcile-dnr-verification|reconcile-dnr-match|reconcile-finalize|"
+              "keepalive-catalog-reconcile-protection|"
               "keepalive-user-rule-final-restore"
           )
           operation_classes = (
@@ -1457,12 +1514,25 @@ jobs:
               r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
           )
           counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          dnr_stages = (
+              "reconcile-dnr",
+              "reconcile-dnr-read",
+              "reconcile-dnr-mutation",
+              "reconcile-dnr-verification",
+              "reconcile-dnr-match",
+          )
           with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
               sys.argv[2], "w", encoding="utf-8"
           ) as output:
               for line in source:
                   match = marker.search(line)
                   if match:
+                      if (
+                          match.group(1) in dnr_stages
+                          and match.group(2) == "error"
+                          and match.group(3) != "reconcile-dnr"
+                      ):
+                          continue
                       safe = "FLOORP_UBOL_STARTUP_STAGE stage=" + match.group(1)
                       if match.group(2) is not None:
                           safe += " category=" + match.group(2)
@@ -1550,12 +1620,15 @@ jobs:
             local checker_stderr="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-checker.stderr"
             local export_error="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-xcresult-export.log"
             local evidence_path="$RUNNER_TEMP/pr216-intel-${JOB_KEY}-${arm}-safe-evidence.txt"
+            local xcodebuild_status=255
             local xcodebuild_status_text=na
             local result_text=unavailable
             local test_status=infrastructure
             local error_class=simulator-preparation
             local marker_count=0
             local keepalive_marker_count=0
+            local classification_output classification_line candidate_class candidate_source
+            local failure_class failure_class_source
 
             if prepare_simulator "$arm" "$use_initial"; then
               local command=(
@@ -1646,11 +1719,48 @@ jobs:
               fi
             fi
 
+            failure_class="none"
+            failure_class_source="not-applicable"
+            if [[ "$test_status" != "passed" ]]; then
+              failure_class="unknown"
+              failure_class_source="none"
+              classification_output="$(
+                python3 scripts/ci/classify-pr216-arm-failure.py \
+                  --results "$results_path" \
+                  --log "$log_path" \
+                  --evidence "$evidence_path" \
+                  --test "${test_identifier}()" \
+                  --xcodebuild-status "$xcodebuild_status" \
+                  --result "$result_text" \
+                  --error-class "$error_class" \
+                  --marker-count "$marker_count" \
+                  --keepalive-marker-count "$keepalive_marker_count" \
+                2>/dev/null || true
+              )"
+              classification_line="${classification_output%%$'\n'*}"
+              case "$classification_line" in
+                failure_class=*" classification_source="*)
+                  candidate_class="${classification_line#failure_class=}"
+                  candidate_class="${candidate_class%% classification_source=*}"
+                  candidate_source="${classification_line##* classification_source=}"
+                  case "$candidate_class" in
+                    none|timeout|assertion|process-crash|js-timeout|restore-failure|rollback-failure|missing-evidence|unknown)
+                      failure_class="$candidate_class"
+                      ;;
+                  esac
+                  case "$candidate_source" in
+                    not-applicable|status|evidence|xcresult|log|none)
+                      failure_class_source="$candidate_source"
+                      ;;
+                  esac
+                  ;;
+              esac
+            fi
             local end_ms elapsed_ms
             end_ms="$(now_ms)"
             elapsed_ms=$(( end_ms - started_ms ))
-            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count"               >> "$results_manifest"
+            printf 'PR216_INTEL_COMPARISON stage=test-arm category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s error_class=%s marker_count=%s keepalive_marker_count=%s failure_class=%s failure_classification_source=%s\n'               "$elapsed_ms" "$test_status" "$arm" "$xcodebuild_status_text" "$result_text" "$error_class" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_class_source"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n'               "$arm" "$test_status" "$elapsed_ms" "$xcodebuild_status_text" "$result_text" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_class_source"               >> "$results_manifest"
           }
 
           if [[ "$COMPARISON_MODE" == "catalog" ]]; then
@@ -1724,7 +1834,7 @@ jobs:
           passed_count=0
           failed_count=0
           if [[ -f "$results_manifest" ]]; then
-            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count; do
+            while IFS=$'\t' read -r arm status elapsed xcodebuild_status result marker_count keepalive_marker_count failure_class failure_classification_source extra; do
               [[ -n "$arm" ]] || continue
               total_count=$((total_count + 1))
               if [[ "$status" == "passed" ]]; then
@@ -1732,7 +1842,7 @@ jobs:
               else
                 failed_count=$((failed_count + 1))
               fi
-              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count"
+              printf 'PR216_INTEL_COMPARISON stage=test-summary category=complete operation_class=test elapsed_ms=%s status=%s arm=%s xcodebuild_status=%s result=%s marker_count=%s keepalive_marker_count=%s failure_class=%s failure_classification_source=%s\n'                 "$elapsed" "$status" "$arm" "$xcodebuild_status" "$result" "$marker_count" "$keepalive_marker_count" "$failure_class" "$failure_classification_source"
             done < "$results_manifest"
           fi
           printf 'PR216_INTEL_COMPARISON stage=evidence-summary category=complete operation_class=summary elapsed_ms=0 status=complete total_count=%s passed_count=%s not_passed_count=%s\n'             "$total_count" "$passed_count" "$failed_count"

@@ -21,8 +21,8 @@ import zipfile
 
 
 BASE_ARCHIVE_SHA256 = "62413b4155da10696fcdd45f28a898f7e3bc7e4653e2cf8a9a23ce4413f37f45"
-PATCH_SHA256 = "63bfe08408b8efc47bef1966bbafc65590edf6980fa455a73ccaaf2025000362"
-PATCHED_ARCHIVE_SHA256 = "8cfda8256f19e9006103ad4b05c7dc8657e9edb15dd439e748d6495cf13a9124"
+PATCH_SHA256 = "f02113f378dd2bd185b968568b49f153d57c7fc9395b80aab6beb9a6ad30e7da"
+PATCHED_ARCHIVE_SHA256 = "3682e0325821794cdf2dbc3eda7f5a5e8e4aae08df5c0e87278a0343a2f316ad"
 ARCHIVE_RELATIVE_PATH = "firefox-ios/Floorp/NativeWebExtensions/Bundled/uBOLite-floorp-ios-2026.825.1619.zip"
 PATCH_RELATIVE_PATH = "scripts/ci/pr216-ubol-settings-restore-diagnostics.patch"
 VERIFIER_RELATIVE_PATH = "scripts/native-webextensions/verify_bundled_extensions.py"
@@ -33,16 +33,22 @@ ARCHIVE_NAME_INVENTORY_SHA256 = "fc0dcb54b0b466a70d4ae4625393561d1bebaee2632a5ff
 RULESET_PAYLOAD_SHA256 = "347f9755b3091f7812676002e6264828434b30be9bb681671befba17477fcc72"
 MAX_PACKAGE_BYTE_COUNT = 64 * 1048576
 TARGET_MODULES = (
+    "js/debug.js",
     "js/floorp-reconcile.js",
     "js/backup-restore.js",
+    "js/ruleset-manager.js",
 )
 BASE_MODULE_SHA256 = {
+    "js/debug.js": "0cc4733bdfdc208bf1da6bb565358c921a6a4d0bfdd6df274f06fe675c2d22b7",
     "js/floorp-reconcile.js": "32eb78fd501a5801054c3cda349dc05f439df4fa20c7661807ecd86e54e781b7",
     "js/backup-restore.js": "09dbc0518df0deafea3502d72a8bba66fe0394b5d7b88ccbf227a8ccfcfa921a",
+    "js/ruleset-manager.js": "1dc84f8cef62d9b21c3134b70cb4b205562ae834583f79791619658a04ca87d8",
 }
 PATCHED_MODULE_SHA256 = {
-    "js/floorp-reconcile.js": "53ebf6368c87944143ac711aaa3bcfec22378f8845ec97bf83fac17fdea8b886",
-    "js/backup-restore.js": "38d151a7aa68357d9d023fd7c3eb555bad07d1a9635143aa1bccc32c18025a3e",
+    "js/debug.js": "7f9ffa2c5e2131cd119d4e5d327a9189cb4306084fa2de9940125ab5d670aeef",
+    "js/floorp-reconcile.js": "59ffd65ebb2e9ba018e77b95646ccbe3c2fdc573365e6c038033b57404269645",
+    "js/backup-restore.js": "b7f74a28a54d345add1c620c25db200b2657e1f12fe40640edf499f49563ab05",
+    "js/ruleset-manager.js": "b7bc02400e5d0bc495961251579abfdf0fa412f7d85340cbe410111852a4df69",
 }
 INTEGRATION_TEST_RELATIVE_PATH = (
     "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/"
@@ -59,13 +65,14 @@ DIGEST_REFERENCE_COUNTS = {
 PINNED_DIGEST_REFERENCE_PRE_SHA256 = {
     "firefox-ios/Floorp/NativeWebExtensions/FloorpNativeWebExtensionModels.swift": "92b2eadce80060054e7766d6207287c0d67fc21a8cf0e6894a83f5b47e7f7ad6",
     "firefox-ios/Floorp/NativeWebExtensions/Bundled/uBOLite-floorp-ios-2026.825.1619.provenance.json": "021b13fb95fe26c140b1428238983e2307114ac7b5699b3784237f556640e831",
-    INTEGRATION_TEST_RELATIVE_PATH: "fe9b82178629e69504527c0b3ec1f4c56dac2b82f633f67f19c8c0c8bbc43de4",
+    INTEGRATION_TEST_RELATIVE_PATH: "0bc06f89e32d9106cf6c1fde6a16148d563cd462162d1c9e2c525b11296f2173",
     "docs/app-review-notes-native-webextensions.md": "6cac4f7e5e1c179b993eb0943c29a90517a7bf79bba5e96524db2aa0f8019b59",
     "docs/floorp-ios-wkwebextension-native-replacement-design.md": "5cd7a59a3cbc5d3d0c6fdfb03edd3400927c8cb07caa26aaafd1846066a948bd",
     VERIFIER_RELATIVE_PATH: VERIFIER_ORIGINAL_SHA256,
 }
 PROTECTED_FILE_SHA256 = {
     ".github/workflows/ci.yml": "914c1a93bade1101dee6a0e4a4f7ef54ada3ad51cd218f8fbd4ffa73e9445382",
+    ".github/workflows/pr216-intel-comparison.yml": "4b266cf27b9c24beaa68d417274099524496fd65204d4b39ec0b72a5570b151d",
     "firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan": "24c938840430b36685ae17a0f95d48183b1506f8d6bc206cfdd4f90a9069ec1e",
     "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpUBOLWebKitDiagnosticsTests.swift": "e5d64485add617ccf72a44b164def7af6b990165dfa3d8565202d53d2f7b8f03",
     "firefox-ios/Floorp/NativeWebExtensions/FloorpNativeWebExtensionInstaller.swift": "60f79346cab3d5d4e1243d98873fd68b598f81c6530169b8a83c0965e4eff6fa",
@@ -86,14 +93,24 @@ CATALOG_SELECTOR = (
 PRODUCTION_KEEPALIVE_SELECTOR = PRODUCTION_HOST_SELECTOR + "KeepaliveComparison"
 CATALOG_KEEPALIVE_SELECTOR = CATALOG_SELECTOR + "KeepaliveComparison"
 JS_DIAGNOSTIC_HOOK_REQUIREMENTS = {
-    "js/floorp-reconcile.js": (
+    "js/debug.js": (
         "const diagnosticStages = new Set([",
-        "'reconcile-dnr',",
-        "'reconcile-finalize',",
+        "'reconcile-dnr-read',",
+        "'reconcile-dnr-mutation',",
+        "'reconcile-dnr-verification',",
+        "'reconcile-dnr-match',",
+        "stage.startsWith('reconcile-dnr-')",
         "globalThis.webkit?.messageHandlers?.floorpUBOLStartupStage",
         "handler.postMessage(payload);",
         "export async function measureFloorpProtectionDiagnostic",
         "payload.operationClass",
+    ),
+    "js/floorp-reconcile.js": (
+        "reconcileDnrDiagnosticToken",
+        "'reconcile-dnr-match',",
+        "if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false )",
+        "markFloorpProtectionDiagnostic(",
+        "throw new Error('Foreground static ruleset readback mismatch');",
     ),
     "js/backup-restore.js": (
         "measureFloorpProtectionDiagnostic,",
@@ -102,6 +119,18 @@ JS_DIAGNOSTIC_HOOK_REQUIREMENTS = {
         "restoreDiagnostic.operationClass",
         "rollbackDiagnostic.operationClass",
         "throw new AggregateError(",
+    ),
+    "js/ruleset-manager.js": (
+        "const reconcileDnrDiagnosticToken = Object.freeze({ floorpReconcileDnr: true });",
+        "function beginReconcileDnrDiagnostic",
+        "function endReconcileDnrDiagnostic",
+        "'reconcile-dnr-read',",
+        "'reconcile-dnr-mutation',",
+        "'reconcile-dnr-verification',",
+        "localRead(RULESET_RECONCILIATION_KEY)",
+        "updateDynamicAndSessionRules()",
+        "updateEnabledRulesets(",
+        "getAvailableStaticRuleCount()",
     ),
 }
 SWIFT_DIAGNOSTIC_HELPER_REQUIREMENTS = (
@@ -113,6 +142,13 @@ SWIFT_DIAGNOSTIC_HELPER_REQUIREMENTS = (
     "pingCount.intValue <= 99",
     'pingCountField = " ping_count=\\(pingCount.intValue)"',
     "assertKeepaliveStageValidationEnforcesFixedBounds()",
+    "assertReconcileDNRDetailedStageValidationEnforcesFixedContract()",
+    "\"reconcile-dnr-read\",",
+    "\"reconcile-dnr-mutation\",",
+    "\"reconcile-dnr-verification\",",
+    "\"reconcile-dnr-match\",",
+    "for invalidOperationClass in [\"restore-begin\", \"unknown\"]",
+    "240_000_000_000",
     "extensionUserContentController.add(",
     "FloorpUBOLStartupStageScriptMessageHandler.messageHandlerName",
 )
@@ -830,6 +866,70 @@ def validate_acceptance_wiring(root: Path) -> dict[str, object]:
     }
 
 
+def validate_comparison_wiring(root: Path) -> dict[str, object]:
+    workflow_path = ".github/workflows/pr216-intel-comparison.yml"
+    workflow = regular_file(root, workflow_path).read_text(encoding="utf-8")
+    require(workflow.count(EXPECTED_INVOCATION) == 2, "comparison workflow preparation invocation count changed")
+    require(workflow.count("name: PR216 Intel keepalive comparison") == 1, "comparison workflow name changed")
+    require(
+        workflow.count("validation/pr216-intel-ab-fa52380cab-20261227") == 1,
+        "comparison workflow validation branch changed",
+    )
+    require(workflow.count("runs-on: macos-26-intel") == 1, "macOS 26 Intel job binding changed")
+    require(workflow.count("runs-on: macos-15-intel") == 1, "macOS 15 Intel job binding changed")
+    environment_entries = {
+        "catalog_a": f"  CATALOG_A: {CATALOG_SELECTOR}",
+        "catalog_b": f"  CATALOG_B: {CATALOG_KEEPALIVE_SELECTOR}",
+        "production_a": f"  PRODUCTION_A: {PRODUCTION_HOST_SELECTOR}",
+        "production_b": f"  PRODUCTION_B: {PRODUCTION_KEEPALIVE_SELECTOR}",
+        "release_acceptance": f"  RELEASE_ACCEPTANCE: {RELEASE_ACCEPTANCE_SELECTOR}",
+    }
+    for label, entry in environment_entries.items():
+        require(workflow.count(entry) == 1, f"comparison workflow selector environment changed: {label}")
+    arm_commands = {
+        "catalog_a": 'run_test_arm arm-a "$CATALOG_A" 0 "" 720 1',
+        "catalog_b": 'run_test_arm arm-b "$CATALOG_B" 0 "" 720 0',
+        "production_a": 'run_test_arm arm-a "$PRODUCTION_A" 0 "" 720 1',
+        "production_b": 'run_test_arm arm-b "$PRODUCTION_B" 0 "" 720 0',
+        "release_acceptance": 'run_test_arm release "$RELEASE_ACCEPTANCE" 1 "FLOORP_UBOL_RELEASE_GATE report" 720 0',
+    }
+    for label, command in arm_commands.items():
+        require(workflow.count(command) == 2, f"comparison workflow A/B arm binding changed: {label}")
+    require(workflow.count("-testPlan FloorpCI") == 4, "comparison workflow FloorpCI test-plan binding count changed")
+    require("-skip-testing" not in workflow, "comparison workflow contains a test skip override")
+    require(
+        "FLOORP_UBOL_TEST_PACKAGE_PATH" not in workflow,
+        "comparison workflow must not override the bundled package path",
+    )
+    require(
+        workflow.count("scripts/native-webextensions/verify_bundled_extensions.py") == 2,
+        "comparison workflow static verifier invocation count changed",
+    )
+    require(
+        workflow.count("python3 -m unittest discover -s scripts/native-webextensions/tests -p 'test_*.py'") == 2,
+        "comparison workflow native-webextensions test invocation count changed",
+    )
+    require(
+        workflow.count("TEST_RUNNER_FLOORP_RUN_UBOL_DNR_DIAGNOSTICS=1") == 2,
+        "comparison workflow uBOL diagnostics opt-in count changed",
+    )
+    require(
+        workflow.count("FLOORP_UBOL_RELEASE_GATE report") == 2,
+        "comparison workflow release completion marker count changed",
+    )
+    return {
+        "ab_arm_commands_validated": len(arm_commands),
+        "floorpci_test_plan_bindings": 4,
+        "intel_runners": [ "macos-26-intel", "macos-15-intel" ],
+        "preparation_invocations": 2,
+        "release_completion_marker": "FLOORP_UBOL_RELEASE_GATE report",
+        "selector_environment_entries": len(environment_entries),
+        "skip_testing_present": False,
+        "static_verifier_invocations": 2,
+        "test_package_path_override_present": False,
+    }
+
+
 def digest_reference_updates(root: Path) -> tuple[dict[str, bytes], dict[str, bytes], list[dict[str, object]]]:
     originals = {}
     updates = {}
@@ -928,6 +1028,7 @@ def prepare(arguments: argparse.Namespace) -> dict[str, object]:
     initial_git = initial_git_state(root)
     protected_files = validate_protected_files(root)
     acceptance = validate_acceptance_wiring(root)
+    acceptance["comparison_workflow"] = validate_comparison_wiring(root)
 
     archive_path = regular_file(root, ARCHIVE_RELATIVE_PATH)
     patch_path = regular_file(root, PATCH_RELATIVE_PATH)

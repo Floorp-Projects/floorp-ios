@@ -40,9 +40,19 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
         "reconcile-authorize",
         "reconcile-static",
         "reconcile-dnr",
+        "reconcile-dnr-read",
+        "reconcile-dnr-mutation",
+        "reconcile-dnr-verification",
+        "reconcile-dnr-match",
         "reconcile-finalize",
         "keepalive-catalog-reconcile-protection",
         "keepalive-user-rule-final-restore",
+    ]
+    private static let reconcileDNRDetailedStages: Set<String> = [
+        "reconcile-dnr-read",
+        "reconcile-dnr-mutation",
+        "reconcile-dnr-verification",
+        "reconcile-dnr-match",
     ]
     private static let allowedCategories: Set<String> = [
         "start",
@@ -116,6 +126,9 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
             }
             if category == "error" {
                 guard let operationClass, allowedOperationClasses.contains(operationClass) else {
+                    return nil
+                }
+                if reconcileDNRDetailedStages.contains(stage), operationClass != "reconcile-dnr" {
                     return nil
                 }
                 operationClassField = " operation_class=\(operationClass)"
@@ -334,6 +347,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
                 + "category=start elapsed_ms=10000 ping_count=1"
         )
         assertKeepaliveStageValidationEnforcesFixedBounds()
+        assertReconcileDNRDetailedStageValidationEnforcesFixedContract()
         XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
             "stage": "reconcile-dnr",
             "category": "secret-not-logged",
@@ -11292,6 +11306,59 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             url: URL(fileURLWithPath: directory, isDirectory: true)
                 .appendingPathComponent("registry-v2.json")
         )
+    }
+
+    private func assertReconcileDNRDetailedStageValidationEnforcesFixedContract() {
+        let stages = [
+            "reconcile-dnr-read",
+            "reconcile-dnr-mutation",
+            "reconcile-dnr-verification",
+            "reconcile-dnr-match",
+        ]
+        for stage in stages {
+            for category in ["start", "complete"] {
+                XCTAssertEqual(
+                    FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                        "stage": stage,
+                        "category": category,
+                        "elapsedMilliseconds": NSNumber(value: 1234),
+                        "message": "secret-not-logged",
+                    ]),
+                    "FLOORP_UBOL_STARTUP_STAGE stage=\(stage) category=\(category) elapsed_ms=1234"
+                )
+            }
+            XCTAssertEqual(
+                FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                    "stage": stage,
+                    "category": "error",
+                    "operationClass": "reconcile-dnr",
+                    "elapsedMilliseconds": NSNumber(value: 1234),
+                    "message": "secret-not-logged",
+                    "url": "https://example.invalid/",
+                ]),
+                "FLOORP_UBOL_STARTUP_STAGE stage=\(stage) category=error "
+                    + "operation_class=reconcile-dnr elapsed_ms=1234"
+            )
+            for invalidOperationClass in ["restore-begin", "unknown"] {
+                XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                    "stage": stage,
+                    "category": "error",
+                    "operationClass": invalidOperationClass,
+                    "elapsedMilliseconds": NSNumber(value: 1234),
+                ]))
+            }
+            XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": stage,
+                "category": "error",
+                "elapsedMilliseconds": NSNumber(value: 1234),
+            ]))
+            XCTAssertNil(FloorpUBOLStartupStageScriptMessageHandler.validatedLogLine(body: [
+                "stage": stage,
+                "category": "complete",
+                "operationClass": "reconcile-dnr",
+                "elapsedMilliseconds": NSNumber(value: 1234),
+            ]))
+        }
     }
 
     private func assertKeepaliveStageValidationEnforcesFixedBounds() {

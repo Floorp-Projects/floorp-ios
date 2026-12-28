@@ -1,9 +1,12 @@
---- a/js/floorp-reconcile.js
-+++ b/js/floorp-reconcile.js
-@@ -30,7 +30,118 @@
- 
- let reconciliationTail = Promise.resolve();
- const settingsRestoreLockName = 'floorp.ubol.settings-restore.v1';
+--- a/js/debug.js
++++ b/js/debug.js
+@@ -38,6 +38,130 @@
+     const { permissions } = webext.runtime.getManifest();
+     return permissions?.includes('declarativeNetRequestFeedback') ?? false;
+ })();
++
++/******************************************************************************/
++
 +const diagnosticStages = new Set([
 +    'restore',
 +    'restore-validate',
@@ -20,6 +23,10 @@
 +    'reconcile-authorize',
 +    'reconcile-static',
 +    'reconcile-dnr',
++    'reconcile-dnr-read',
++    'reconcile-dnr-mutation',
++    'reconcile-dnr-verification',
++    'reconcile-dnr-match',
 +    'reconcile-finalize',
 +]);
 +const diagnosticCategories = new Set([ 'start', 'complete', 'error' ]);
@@ -42,8 +49,8 @@
 +    'rollback-unknown',
 +    'unknown',
 +]);
- 
-+function diagnosticNow() {
++
++export function floorpProtectionDiagnosticNow() {
 +    try {
 +        const now = globalThis.performance?.now?.();
 +        return typeof now === 'number' && Number.isFinite(now) ? now : undefined;
@@ -53,7 +60,7 @@
 +}
 +
 +function diagnosticElapsedMilliseconds(startedAt) {
-+    const endedAt = diagnosticNow();
++    const endedAt = floorpProtectionDiagnosticNow();
 +    if ( typeof startedAt !== 'number' || typeof endedAt !== 'number' ) {
 +        return 0;
 +    }
@@ -63,6 +70,7 @@
 +function diagnosticOperationClassForStage(stage) {
 +    if ( stage === 'restore' ) { return 'restore-unknown'; }
 +    if ( stage === 'rollback' ) { return 'rollback-unknown'; }
++    if ( stage.startsWith('reconcile-dnr-') ) { return 'reconcile-dnr'; }
 +    return diagnosticOperationClassNames.has(stage) ? stage : 'unknown';
 +}
 +
@@ -70,7 +78,12 @@
 +    return diagnosticOperationClassNames.has(candidate) ? candidate : 'unknown';
 +}
 +
-+function markFloorpProtectionDiagnostic(stage, category, startedAt, operationClass) {
++export function markFloorpProtectionDiagnostic(
++    stage,
++    category,
++    startedAt,
++    operationClass
++) {
 +    if ( diagnosticStages.has(stage) === false ) { return; }
 +    if ( diagnosticCategories.has(category) === false ) { return; }
 +    const payload = {
@@ -96,7 +109,7 @@
 +    operation,
 +    diagnosticContext
 +) {
-+    const startedAt = diagnosticNow();
++    const startedAt = floorpProtectionDiagnosticNow();
 +    markFloorpProtectionDiagnostic(stage, 'start', startedAt);
 +    try {
 +        const result = await operation();
@@ -115,11 +128,36 @@
 +        throw reason;
 +    }
 +}
+ 
+ /******************************************************************************/
+ 
+--- a/js/floorp-reconcile.js
++++ b/js/floorp-reconcile.js
+@@ -26,11 +26,22 @@
+     enabledRulesetsMatch,
+     enableRulesets,
+     patchDefaultRulesets,
++    reconcileDnrDiagnosticToken,
+ } from './ruleset-manager.js';
 +
++import {
++    floorpProtectionDiagnosticNow,
++    markFloorpProtectionDiagnostic,
++    measureFloorpProtectionDiagnostic,
++} from './debug.js';
++
++export {
++    floorpProtectionDiagnosticOperationClass,
++    measureFloorpProtectionDiagnostic,
++} from './debug.js';
+ 
+ let reconciliationTail = Promise.resolve();
+ const settingsRestoreLockName = 'floorp.ubol.settings-restore.v1';
+-
  function withSettingsRestoreLock(operation) {
      const lockManager = globalThis.navigator?.locks;
      if ( typeof lockManager?.request !== 'function' ) {
-@@ -47,56 +158,66 @@
+@@ -47,56 +58,98 @@
  }
  
  async function reconcileProtectionNow(options = {}) {
@@ -148,16 +186,7 @@
 -    if ( Array.isArray(options.enabledRulesets) ) {
 -        rulesetConfig.enabledRulesets = options.enabledRulesets.slice();
 -    }
-+    await measureFloorpProtectionDiagnostic('reconcile-static', async () => {
-+        await loadRulesetConfig();
-+        if ( rulesetConfig.version !== version ) {
-+            rulesetConfig.version = version;
-+            await patchDefaultRulesets();
-+        }
-+        if ( Array.isArray(options.enabledRulesets) ) {
-+            rulesetConfig.enabledRulesets = options.enabledRulesets.slice();
-+        }
- 
+-
 -    // Durable intent is committed before the WebKit static DNR mutation. If
 -    // this page is evicted at any later await, the next foreground probe sees
 -    // the same target and resumes the idempotent reconciliation.
@@ -179,6 +208,28 @@
 -    if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false ) {
 -        throw new Error('Foreground static ruleset readback mismatch');
 -    }
+-
+-    const finalized = assertSuccessfulMessageResponse(
+-        await runtime.sendMessage({
+-            what: 'floorpFinalizeForegroundReconciliation',
+-            settingsRestoreId: options.settingsRestoreId,
+-        })
+-    );
+-    if ( finalized?.ready !== true ) {
+-        throw new Error(
+-            finalized?.error || 'Background protection reconciliation failed'
+-        );
+-    }
++    await measureFloorpProtectionDiagnostic('reconcile-static', async () => {
++        await loadRulesetConfig();
++        if ( rulesetConfig.version !== version ) {
++            rulesetConfig.version = version;
++            await patchDefaultRulesets();
++        }
++        if ( Array.isArray(options.enabledRulesets) ) {
++            rulesetConfig.enabledRulesets = options.enabledRulesets.slice();
++        }
++
 +        // Durable intent is committed before the WebKit static DNR mutation. If
 +        // this page is evicted at any later await, the next foreground probe sees
 +        // the same target and resumes the idempotent reconciliation.
@@ -188,7 +239,8 @@
 +        const result = await enableRulesets(
 +            rulesetConfig.enabledRulesets,
 +            true,
-+            true
++            true,
++            reconcileDnrDiagnosticToken
 +        );
 +        if ( result.error ) { throw new Error(result.error); }
 +        if ( result.foregroundReconciliationRequired ) {
@@ -199,29 +251,50 @@
 +        }
 +        rulesetConfig.enabledRulesets = result.enabledRulesets;
 +        await saveRulesetConfig();
-+        if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false ) {
++        const matchStartedAt = floorpProtectionDiagnosticNow();
++        markFloorpProtectionDiagnostic(
++            'reconcile-dnr-match',
++            'start',
++            matchStartedAt
++        );
++        let rulesetMismatch = false;
++        try {
++            if ( await enabledRulesetsMatch(rulesetConfig.enabledRulesets) === false ) {
++                rulesetMismatch = true;
++            }
++        } catch(reason) {
++            markFloorpProtectionDiagnostic(
++                'reconcile-dnr-match',
++                'error',
++                matchStartedAt,
++                'reconcile-dnr'
++            );
++            throw reason;
++        }
++        if ( rulesetMismatch ) {
++            markFloorpProtectionDiagnostic(
++                'reconcile-dnr-match',
++                'error',
++                matchStartedAt,
++                'reconcile-dnr'
++            );
 +            throw new Error('Foreground static ruleset readback mismatch');
 +        }
++        markFloorpProtectionDiagnostic(
++            'reconcile-dnr-match',
++            'complete',
++            matchStartedAt
++        );
 +        return result;
 +    });
- 
--    const finalized = assertSuccessfulMessageResponse(
--        await runtime.sendMessage({
--            what: 'floorpFinalizeForegroundReconciliation',
--            settingsRestoreId: options.settingsRestoreId,
--        })
--    );
--    if ( finalized?.ready !== true ) {
--        throw new Error(
--            finalized?.error || 'Background protection reconciliation failed'
++
 +    const finalized = await measureFloorpProtectionDiagnostic('reconcile-finalize', async () => {
 +        const finalized = assertSuccessfulMessageResponse(
 +            await runtime.sendMessage({
 +                what: 'floorpFinalizeForegroundReconciliation',
 +                settingsRestoreId: options.settingsRestoreId,
 +            })
-         );
--    }
++        );
 +        if ( finalized?.ready !== true ) {
 +            throw new Error(
 +                finalized?.error || 'Background protection reconciliation failed'
@@ -232,7 +305,7 @@
      return {
          ready: true,
          version,
-@@ -106,12 +227,37 @@
+@@ -106,12 +159,37 @@
      };
  }
  
@@ -262,7 +335,7 @@
 +}
 +
  export function reconcileProtection(options = {}) {
-+    const lockStartedAt = diagnosticNow();
++    const lockStartedAt = floorpProtectionDiagnosticNow();
 +    markFloorpProtectionDiagnostic('reconcile-lock', 'start', lockStartedAt);
      const operation = reconciliationTail
          .catch(( ) => undefined)
@@ -275,16 +348,14 @@
          ready: false,
 --- a/js/backup-restore.js
 +++ b/js/backup-restore.js
-@@ -24,7 +24,11 @@
- } from './imported-lists.js';
+@@ -25,6 +25,10 @@
  
  import { localRead, runtime, sendMessage } from './ext.js';
--import { reconcileProtection } from './floorp-reconcile.js';
+ import { reconcileProtection } from './floorp-reconcile.js';
 +import {
 +    floorpProtectionDiagnosticOperationClass,
 +    measureFloorpProtectionDiagnostic,
-+    reconcileProtection,
-+} from './floorp-reconcile.js';
++} from './debug.js';
  
  /******************************************************************************/
  
@@ -320,7 +391,29 @@
 -            throw new Error(
 -                reconciliation.error ||
 -                'Interrupted settings rollback did not reconcile'
--            );
++        let transaction;
++        await measureRestore('restore-begin', async () => {
++            transaction = await sendMessage({ what: 'beginSettingsRestore' });
++            if ( transaction?.foregroundReconciliationRequired === true ) { return; }
++            if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
++                throw new Error('Settings restore transaction response was invalid');
++            }
++        });
++        if ( transaction?.foregroundReconciliationRequired === true ) {
++            await measureRestore(
++                'restore-interrupted-reconcile',
++                async () => {
++                    const reconciliation = await reconcileProtection({
++                        settingsRestoreId: transaction.settingsRestoreId,
++                    });
++                    if ( reconciliation.ready !== true ) {
++                        throw new Error(
++                            reconciliation.error ||
++                            'Interrupted settings rollback did not reconcile'
++                        );
++                    }
++                }
+             );
 -        }
 -        transaction = await sendMessage({ what: 'beginSettingsRestore' });
 -    }
@@ -337,32 +430,10 @@
 -            id: transaction.id,
 -            settingsRestoreId: transaction.id,
 -            enabledRulesets,
-+        let transaction;
-+        await measureRestore('restore-begin', async () => {
-+            transaction = await sendMessage({ what: 'beginSettingsRestore' });
-+            if ( transaction?.foregroundReconciliationRequired === true ) { return; }
-+            if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
-+                throw new Error('Settings restore transaction response was invalid');
-+            }
-         });
+-        });
 -        if ( commit?.foregroundReconciliationRequired === true ) {
 -            const reconciliation = await reconcileProtection({
 -                settingsRestoreId: commit.settingsRestoreId,
-+        if ( transaction?.foregroundReconciliationRequired === true ) {
-+            await measureRestore(
-+                'restore-interrupted-reconcile',
-+                async () => {
-+                    const reconciliation = await reconcileProtection({
-+                        settingsRestoreId: transaction.settingsRestoreId,
-+                    });
-+                    if ( reconciliation.ready !== true ) {
-+                        throw new Error(
-+                            reconciliation.error ||
-+                            'Interrupted settings rollback did not reconcile'
-+                        );
-+                    }
-+                }
-+            );
 +            await measureRestore('restore-begin', async () => {
 +                transaction = await sendMessage({ what: 'beginSettingsRestore' });
 +                if ( typeof transaction?.id !== 'string' || transaction.id === '' ) {
@@ -408,15 +479,6 @@
 -                what: 'rollbackSettingsRestore',
 -                id: transaction.id,
 -                settingsRestoreId: transaction.id,
--            });
--            if ( rollback?.foregroundReconciliationRequired === true ) {
--                const reconciliation = await reconcileProtection({
--                    settingsRestoreId: rollback.settingsRestoreId,
--                });
--                if ( reconciliation.ready !== true ) {
--                    throw new Error(
--                        reconciliation.error ||
--                        'Foreground settings rollback did not reconcile'
 +                if ( commit?.foregroundReconciliationRequired === true ) {
 +                    const reconciliation = await measureRestore(
 +                        'restore-commit-reconcile',
@@ -432,7 +494,7 @@
 +                            }
 +                            return reconciliation;
 +                        }
-                     );
++                    );
 +                    commit = reconciliation.committed === true
 +                        ? { committed: true }
 +                        : await sendMessage({
@@ -441,30 +503,14 @@
 +                            settingsRestoreId: transaction.id,
 +                            enabledRulesets,
 +                        });
-                 }
--                // The finalizer auto-completes a rollingBack journal. Only
--                // resend when it reports that no rollback was completed; the
--                // same ID then preserves the transaction boundary.
--                if ( reconciliation.rolledBack === true ) {
--                    rollback = { rolledBack: true };
--                } else {
--                    rollback = await sendMessage({
--                        what: 'rollbackSettingsRestore',
--                        id: transaction.id,
--                        settingsRestoreId: transaction.id,
--                    });
++                }
 +                if ( commit?.committed !== true ) {
 +                    throw new Error('Settings restore commit response was invalid');
-                 }
--            }
--            if ( rollback?.rolledBack !== true ) {
--                throw new Error('Settings rollback response was invalid');
--            }
--            const readiness = await sendMessage({ what: 'floorpReadiness' });
--            if ( readiness?.ready !== true ) {
--                throw new Error(
--                    readiness?.error || 'Settings rollback did not become ready'
-+            });
++                }
+             });
+-            if ( rollback?.foregroundReconciliationRequired === true ) {
+-                const reconciliation = await reconcileProtection({
+-                    settingsRestoreId: rollback.settingsRestoreId,
 +        } catch(reason) {
 +            const rollbackDiagnostic = {};
 +            const measureRollback = (stage, operation) =>
@@ -521,11 +567,46 @@
 +                            );
 +                        }
 +                    });
-+                });
+                 });
+-                if ( reconciliation.ready !== true ) {
+-                    throw new Error(
+-                        reconciliation.error ||
+-                        'Foreground settings rollback did not reconcile'
+-                    );
+-                }
+-                // The finalizer auto-completes a rollingBack journal. Only
+-                // resend when it reports that no rollback was completed; the
+-                // same ID then preserves the transaction boundary.
+-                if ( reconciliation.rolledBack === true ) {
+-                    rollback = { rolledBack: true };
+-                } else {
+-                    rollback = await sendMessage({
+-                        what: 'rollbackSettingsRestore',
+-                        id: transaction.id,
+-                        settingsRestoreId: transaction.id,
+-                    });
+-                }
+-            }
+-            if ( rollback?.rolledBack !== true ) {
+-                throw new Error('Settings rollback response was invalid');
+-            }
+-            const readiness = await sendMessage({ what: 'floorpReadiness' });
+-            if ( readiness?.ready !== true ) {
+-                throw new Error(
+-                    readiness?.error || 'Settings rollback did not become ready'
 +            } catch(rollbackReason) {
 +                const restoreOperationClass = floorpProtectionDiagnosticOperationClass(
 +                    restoreDiagnostic.operationClass
                  );
+-            }
+-        } catch(rollbackReason) {
+-            throw new AggregateError(
+-                [ reason, rollbackReason ],
+-                'Settings restore and rollback both failed'
+-            );
+-        }
+-        throw reason;
+-    }
 +                const rollbackOperationClass = floorpProtectionDiagnosticOperationClass(
 +                    rollbackDiagnostic.operationClass
 +                );
@@ -538,15 +619,268 @@
 +                        + rollbackOperationClass
 +                        + ')'
 +                );
-             }
--        } catch(rollbackReason) {
--            throw new AggregateError(
--                [ reason, rollbackReason ],
--                'Settings restore and rollback both failed'
--            );
++            }
 +            throw reason;
-         }
--        throw reason;
--    }
++        }
 +    });
  }
+--- a/js/ruleset-manager.js
++++ b/js/ruleset-manager.js
+@@ -38,7 +38,12 @@
+     rulesetConfig,
+     saveRulesetConfig,
+ } from './config.js';
+-import { ubolErr, ubolLog } from './debug.js';
++import {
++    floorpProtectionDiagnosticNow,
++    markFloorpProtectionDiagnostic,
++    ubolErr,
++    ubolLog,
++} from './debug.js';
+ 
+ import { dnr, normalizeSafariDNRRules } from './ext-compat.js';
+ import { fetchJSON } from './fetch.js';
+@@ -57,6 +62,42 @@
+ const TRUSTED_DIRECTIVE_PRIORITY = USER_RULES_PRIORITY + 1000000;
+ const STRICTBLOCK_PRIORITY = 29;
+ const RULESET_RECONCILIATION_KEY = 'floorp.rulesetReconciliation.v1';
++const reconcileDnrDiagnosticToken = Object.freeze({ floorpReconcileDnr: true });
++
++function beginReconcileDnrDiagnostic(stage, diagnosticToken) {
++    if ( diagnosticToken !== reconcileDnrDiagnosticToken ) { return undefined; }
++    const startedAt = floorpProtectionDiagnosticNow();
++    markFloorpProtectionDiagnostic(stage, 'start', startedAt);
++    return { stage, startedAt };
++}
++
++function endReconcileDnrDiagnostic(measurement, classifyError, result) {
++    if ( measurement === undefined ) { return; }
++    let failed = false;
++    if ( typeof classifyError === 'function' ) {
++        try {
++            failed = classifyError(result) === true;
++        } catch {
++            return;
++        }
++    }
++    markFloorpProtectionDiagnostic(
++        measurement.stage,
++        failed ? 'error' : 'complete',
++        measurement.startedAt,
++        failed ? 'reconcile-dnr' : undefined
++    );
++}
++
++function errorReconcileDnrDiagnostic(measurement) {
++    if ( measurement === undefined ) { return; }
++    markFloorpProtectionDiagnostic(
++        measurement.stage,
++        'error',
++        measurement.startedAt,
++        'reconcile-dnr'
++    );
++}
+ 
+ /******************************************************************************/
+ 
+@@ -729,18 +770,31 @@
+ async function enableRulesets(
+     ids,
+     startupFresh = false,
+-    allowStaticMutation = true
++    allowStaticMutation = true,
++    diagnosticToken
+ ) {
+     const afterIds = new Set(ids);
++    const readMeasurement = beginReconcileDnrDiagnostic(
++        'reconcile-dnr-read',
++        diagnosticToken
++    );
++    let initialRead;
++    try {
++        initialRead = await Promise.all([
++            getEnabledRulesets().then(ids => new Set(ids)),
++            getAdminRulesets(startupFresh),
++            getRulesetDetails(),
++        ]);
++        endReconcileDnrDiagnostic(readMeasurement);
++    } catch(reason) {
++        errorReconcileDnrDiagnostic(readMeasurement);
++        throw reason;
++    }
+     const [
+         beforeIds,
+         adminIds,
+         rulesetDetails,
+-    ] = await Promise.all([
+-        getEnabledRulesets().then(ids => new Set(ids)),
+-        getAdminRulesets(startupFresh),
+-        getRulesetDetails(),
+-    ]);
++    ] = initialRead;
+ 
+     for ( const token of adminIds ) {
+         const c0 = token.charAt(0);
+@@ -799,10 +853,36 @@
+         return response;
+     }
+ 
+-    const reconciliationPending = await localRead(RULESET_RECONCILIATION_KEY);
++    const pendingReadMeasurement = beginReconcileDnrDiagnostic(
++        'reconcile-dnr-read',
++        diagnosticToken
++    );
++    let reconciliationPending;
++    try {
++        reconciliationPending = await localRead(RULESET_RECONCILIATION_KEY);
++        endReconcileDnrDiagnostic(pendingReadMeasurement);
++    } catch(reason) {
++        errorReconcileDnrDiagnostic(pendingReadMeasurement);
++        throw reason;
++    }
+     if ( enableRulesetSet.size === 0 && disableRulesetSet.size === 0 ) {
+         if ( reconciliationPending ) {
+-            const result = await updateDynamicAndSessionRules();
++            const pendingMutationMeasurement = beginReconcileDnrDiagnostic(
++                'reconcile-dnr-mutation',
++                diagnosticToken
++            );
++            let result;
++            try {
++                result = await updateDynamicAndSessionRules();
++                endReconcileDnrDiagnostic(
++                    pendingMutationMeasurement,
++                    value => value instanceof Object && value.error !== undefined,
++                    result
++                );
++            } catch(reason) {
++                errorReconcileDnrDiagnostic(pendingMutationMeasurement);
++                throw reason;
++            }
+             if ( result?.error ) {
+                 response.error = result.error;
+             } else {
+@@ -810,9 +890,15 @@
+             }
+         }
+         response.enabledRulesets = Array.from(beforeIds);
++        const pendingVerificationMeasurement = beginReconcileDnrDiagnostic(
++            'reconcile-dnr-verification',
++            diagnosticToken
++        );
+         try {
+             response.staticRuleCount = await dnr.getAvailableStaticRuleCount();
++            endReconcileDnrDiagnostic(pendingVerificationMeasurement);
+         } catch(reason) {
++            errorReconcileDnrDiagnostic(pendingVerificationMeasurement);
+             ubolErr(`getEnabledRulesets/${reason}`);
+             response.error ||= `${reason}`;
+         }
+@@ -834,23 +920,66 @@
+             enabledRulesets: Array.from(afterIds),
+         });
+     }
+-    const nativeStockUpdated = await updateEnabledRulesets(
+-        enableRulesetIds,
+-        disableRulesetIds,
+-        response,
++    const stockMutationMeasurement = beginReconcileDnrDiagnostic(
++        'reconcile-dnr-mutation',
++        diagnosticToken
+     );
++    let nativeStockUpdated;
++    try {
++        nativeStockUpdated = await updateEnabledRulesets(
++            enableRulesetIds,
++            disableRulesetIds,
++            response,
++        );
++        endReconcileDnrDiagnostic(
++            stockMutationMeasurement,
++            ( ) => response.error !== undefined
++        );
++    } catch(reason) {
++        errorReconcileDnrDiagnostic(stockMutationMeasurement);
++        throw reason;
++    }
+     response.stockUpdated = nativeStockUpdated || response.stockUpdated;
+     if ( response.stockUpdated ) {
+-        const result = await updateDynamicAndSessionRules();
++        const dynamicMutationMeasurement = beginReconcileDnrDiagnostic(
++            'reconcile-dnr-mutation',
++            diagnosticToken
++        );
++        let result;
++        try {
++            result = await updateDynamicAndSessionRules();
++            endReconcileDnrDiagnostic(
++                dynamicMutationMeasurement,
++                value => value instanceof Object && value.error !== undefined,
++                result
++            );
++        } catch(reason) {
++            errorReconcileDnrDiagnostic(dynamicMutationMeasurement);
++            throw reason;
++        }
+         if ( result?.error ) {
+             const rollback = {};
+-            const didRollback = nativeStockUpdated
+-                ? await updateEnabledRulesets(
+-                    disableRulesetIds,
+-                    enableRulesetIds,
+-                    rollback,
+-                )
+-                : true;
++            let didRollback = true;
++            if ( nativeStockUpdated ) {
++                const rollbackMutationMeasurement = beginReconcileDnrDiagnostic(
++                    'reconcile-dnr-mutation',
++                    diagnosticToken
++                );
++                try {
++                    didRollback = await updateEnabledRulesets(
++                        disableRulesetIds,
++                        enableRulesetIds,
++                        rollback,
++                    );
++                    endReconcileDnrDiagnostic(
++                        rollbackMutationMeasurement,
++                        ( ) => rollback.error !== undefined
++                    );
++                } catch(reason) {
++                    errorReconcileDnrDiagnostic(rollbackMutationMeasurement);
++                    throw reason;
++                }
++            }
+             response.stockUpdated = false;
+             if ( didRollback && rollback.error === undefined ) {
+                 await localRemove(RULESET_RECONCILIATION_KEY);
+@@ -874,6 +1003,10 @@
+         response.changed = true;
+     }
+ 
++    const verificationMeasurement = beginReconcileDnrDiagnostic(
++        'reconcile-dnr-verification',
++        diagnosticToken
++    );
+     await getEnabledRulesets().then(enabledRulesets => {
+         const expected = Array.from(expectedIds).sort();
+         const actual = enabledRulesets.slice().sort();
+@@ -886,7 +1019,9 @@
+     }).then(count => {
+         ubolLog(`Available static rule count: ${count}`);
+         response.staticRuleCount = count;
++        endReconcileDnrDiagnostic(verificationMeasurement);
+     }).catch(reason => {
++        errorReconcileDnrDiagnostic(verificationMeasurement);
+         ubolErr(`getEnabledRulesets/${reason}`);
+         response.error ||= `${reason}`;
+         response.enabledRulesets ??= Array.from(beforeIds);
+@@ -1134,6 +1269,7 @@
+ 
+ export {
+     enableRulesets,
++    reconcileDnrDiagnosticToken,
+     excludeFromStrictBlock,
+     filteringModesToDNR,
+     getEffectiveUserRules,
