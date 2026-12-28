@@ -575,7 +575,20 @@ jobs:
               "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
               "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
               "reconcile-dnr|reconcile-dnr-read|reconcile-dnr-mutation|"
-              "reconcile-dnr-verification|reconcile-dnr-match|reconcile-finalize|"
+              "reconcile-dnr-verification|reconcile-dnr-match|"
+              "dnr-local-static-readiness-wait|dnr-local-static-lease-wait|"
+              "dnr-local-static-marker-read|dnr-local-static-keeper|"
+              "dnr-local-static-ruleset-snapshot|dnr-local-static-marker-invalidate|"
+              "dnr-local-static-native-write|dnr-local-static-readback|"
+              "dnr-local-static-rollback-read|dnr-local-static-rollback-write|"
+              "dnr-local-static-rollback-readback|dnr-local-static-marker-restore|"
+              "dnr-local-dynamic-keeper-write|dnr-local-session-keeper-write|"
+              "dnr-local-dynamic-write-lease-wait|dnr-local-dynamic-update-keeper-pre|"
+              "dnr-local-dynamic-update-snapshot|dnr-local-dynamic-native-write|"
+              "dnr-local-dynamic-confirm-read|dnr-local-dynamic-update-keeper-post|"
+              "dnr-local-session-write-lease-wait|dnr-local-session-update-keeper-pre|"
+              "dnr-local-session-update-snapshot|dnr-local-session-native-write|"
+              "dnr-local-session-confirm-read|dnr-local-session-update-keeper-post|reconcile-finalize|"
               "keepalive-catalog-reconcile-protection|"
               "keepalive-user-rule-final-restore"
           )
@@ -591,12 +604,65 @@ jobs:
               r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
           )
           counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          release_gate = re.compile(
+              r"FLOORP_UBOL_RELEASE_GATE ([a-z0-9-]+)(?: attempt=([0-9]|[1-9][0-9]))?(?=\s*$)"
+          )
+          negative_validation = re.compile(
+              r"FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_(?:BEGIN|END|OUTCOME_PASS|OUTCOME_FAIL)(?=\s*$)"
+          )
+          release_gate_names = {
+              "server", "optimal-config", "optimal-page",
+              "cosmetic-live-cross-origin-replay", "cosmetic-page-tampering",
+              "popup", "dynamic-session", "strict-block", "complete",
+              "japanese", "japanese-enable-rulesets", "japanese-count-rules",
+              "japanese-restore-session", "japanese-wait-scripts",
+              "japanese-inspect-registrations", "japanese-load-page",
+              "japanese-complete", "private", "background-wake", "report",
+              "context-loaded", "extension-page-loaded", "background-loaded",
+              "extension-page-ready", "private-readiness",
+              "private-readiness-complete", "private-navigation",
+              "private-complete", "private-retry", "normal-readiness",
+              "normal-readiness-complete", "cross-host", "cross-host-return",
+              "background-wake-remove-dynamic",
+              "background-wake-remove-dynamic-complete",
+              "background-wake-remove-session",
+              "background-wake-remove-session-complete",
+              "background-wake-idle-window", "background-wake-document-start",
+              "background-wake-document-start-complete",
+              "background-wake-inspect-state",
+          }
           dnr_stages = (
               "reconcile-dnr",
               "reconcile-dnr-read",
               "reconcile-dnr-mutation",
               "reconcile-dnr-verification",
               "reconcile-dnr-match",
+              "dnr-local-static-readiness-wait",
+              "dnr-local-static-lease-wait",
+              "dnr-local-static-marker-read",
+              "dnr-local-static-keeper",
+              "dnr-local-static-ruleset-snapshot",
+              "dnr-local-static-marker-invalidate",
+              "dnr-local-static-native-write",
+              "dnr-local-static-readback",
+              "dnr-local-static-rollback-read",
+              "dnr-local-static-rollback-write",
+              "dnr-local-static-rollback-readback",
+              "dnr-local-static-marker-restore",
+              "dnr-local-dynamic-keeper-write",
+              "dnr-local-session-keeper-write",
+              "dnr-local-dynamic-write-lease-wait",
+              "dnr-local-dynamic-update-keeper-pre",
+              "dnr-local-dynamic-update-snapshot",
+              "dnr-local-dynamic-native-write",
+              "dnr-local-dynamic-confirm-read",
+              "dnr-local-dynamic-update-keeper-post",
+              "dnr-local-session-write-lease-wait",
+              "dnr-local-session-update-keeper-pre",
+              "dnr-local-session-update-snapshot",
+              "dnr-local-session-native-write",
+              "dnr-local-session-confirm-read",
+              "dnr-local-session-update-keeper-post",
           )
           with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
               sys.argv[2], "w", encoding="utf-8"
@@ -604,6 +670,11 @@ jobs:
               for line in source:
                   match = marker.search(line)
                   if match:
+                      if match.group(1).startswith("dnr-local-"):
+                          if match.group(2) is None:
+                              continue
+                          if match.group(2) != "error" and match.group(3) is not None:
+                              continue
                       if (
                           match.group(1) in dnr_stages
                           and match.group(2) == "error"
@@ -619,6 +690,17 @@ jobs:
                       if match.group(5) is not None:
                           safe += " ping_count=" + match.group(5)
                       output.write(safe + "\n")
+                      continue
+                  release_match = release_gate.search(line)
+                  if release_match and release_match.group(1) in release_gate_names:
+                      safe = "FLOORP_UBOL_RELEASE_GATE " + release_match.group(1)
+                      if release_match.group(2) is not None:
+                          safe += " attempt=" + release_match.group(2)
+                      output.write(safe + "\n")
+                      continue
+                  negative_match = negative_validation.search(line)
+                  if negative_match:
+                      output.write(negative_match.group(0) + "\n")
                       continue
                   counter_match = counter.search(line)
                   if counter_match:
@@ -1498,7 +1580,20 @@ jobs:
               "restore-commit-reconcile|rollback|rollback-request|rollback-reconcile|"
               "rollback-readiness|reconcile-lock|reconcile-authorize|reconcile-static|"
               "reconcile-dnr|reconcile-dnr-read|reconcile-dnr-mutation|"
-              "reconcile-dnr-verification|reconcile-dnr-match|reconcile-finalize|"
+              "reconcile-dnr-verification|reconcile-dnr-match|"
+              "dnr-local-static-readiness-wait|dnr-local-static-lease-wait|"
+              "dnr-local-static-marker-read|dnr-local-static-keeper|"
+              "dnr-local-static-ruleset-snapshot|dnr-local-static-marker-invalidate|"
+              "dnr-local-static-native-write|dnr-local-static-readback|"
+              "dnr-local-static-rollback-read|dnr-local-static-rollback-write|"
+              "dnr-local-static-rollback-readback|dnr-local-static-marker-restore|"
+              "dnr-local-dynamic-keeper-write|dnr-local-session-keeper-write|"
+              "dnr-local-dynamic-write-lease-wait|dnr-local-dynamic-update-keeper-pre|"
+              "dnr-local-dynamic-update-snapshot|dnr-local-dynamic-native-write|"
+              "dnr-local-dynamic-confirm-read|dnr-local-dynamic-update-keeper-post|"
+              "dnr-local-session-write-lease-wait|dnr-local-session-update-keeper-pre|"
+              "dnr-local-session-update-snapshot|dnr-local-session-native-write|"
+              "dnr-local-session-confirm-read|dnr-local-session-update-keeper-post|reconcile-finalize|"
               "keepalive-catalog-reconcile-protection|"
               "keepalive-user-rule-final-restore"
           )
@@ -1514,12 +1609,65 @@ jobs:
               r" elapsed_ms=([0-9]+)(?: ping_count=([0-9]|[1-9][0-9]))?(?=\s*$)"
           )
           counter = re.compile(r"FLOORP_RESTORE_KEEPALIVE_TICKS=(?:-1|[0-9]|[1-9][0-9])(?=\s*$)")
+          release_gate = re.compile(
+              r"FLOORP_UBOL_RELEASE_GATE ([a-z0-9-]+)(?: attempt=([0-9]|[1-9][0-9]))?(?=\s*$)"
+          )
+          negative_validation = re.compile(
+              r"FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_(?:BEGIN|END|OUTCOME_PASS|OUTCOME_FAIL)(?=\s*$)"
+          )
+          release_gate_names = {
+              "server", "optimal-config", "optimal-page",
+              "cosmetic-live-cross-origin-replay", "cosmetic-page-tampering",
+              "popup", "dynamic-session", "strict-block", "complete",
+              "japanese", "japanese-enable-rulesets", "japanese-count-rules",
+              "japanese-restore-session", "japanese-wait-scripts",
+              "japanese-inspect-registrations", "japanese-load-page",
+              "japanese-complete", "private", "background-wake", "report",
+              "context-loaded", "extension-page-loaded", "background-loaded",
+              "extension-page-ready", "private-readiness",
+              "private-readiness-complete", "private-navigation",
+              "private-complete", "private-retry", "normal-readiness",
+              "normal-readiness-complete", "cross-host", "cross-host-return",
+              "background-wake-remove-dynamic",
+              "background-wake-remove-dynamic-complete",
+              "background-wake-remove-session",
+              "background-wake-remove-session-complete",
+              "background-wake-idle-window", "background-wake-document-start",
+              "background-wake-document-start-complete",
+              "background-wake-inspect-state",
+          }
           dnr_stages = (
               "reconcile-dnr",
               "reconcile-dnr-read",
               "reconcile-dnr-mutation",
               "reconcile-dnr-verification",
               "reconcile-dnr-match",
+              "dnr-local-static-readiness-wait",
+              "dnr-local-static-lease-wait",
+              "dnr-local-static-marker-read",
+              "dnr-local-static-keeper",
+              "dnr-local-static-ruleset-snapshot",
+              "dnr-local-static-marker-invalidate",
+              "dnr-local-static-native-write",
+              "dnr-local-static-readback",
+              "dnr-local-static-rollback-read",
+              "dnr-local-static-rollback-write",
+              "dnr-local-static-rollback-readback",
+              "dnr-local-static-marker-restore",
+              "dnr-local-dynamic-keeper-write",
+              "dnr-local-session-keeper-write",
+              "dnr-local-dynamic-write-lease-wait",
+              "dnr-local-dynamic-update-keeper-pre",
+              "dnr-local-dynamic-update-snapshot",
+              "dnr-local-dynamic-native-write",
+              "dnr-local-dynamic-confirm-read",
+              "dnr-local-dynamic-update-keeper-post",
+              "dnr-local-session-write-lease-wait",
+              "dnr-local-session-update-keeper-pre",
+              "dnr-local-session-update-snapshot",
+              "dnr-local-session-native-write",
+              "dnr-local-session-confirm-read",
+              "dnr-local-session-update-keeper-post",
           )
           with open(sys.argv[1], encoding="utf-8", errors="replace") as source, open(
               sys.argv[2], "w", encoding="utf-8"
@@ -1527,6 +1675,11 @@ jobs:
               for line in source:
                   match = marker.search(line)
                   if match:
+                      if match.group(1).startswith("dnr-local-"):
+                          if match.group(2) is None:
+                              continue
+                          if match.group(2) != "error" and match.group(3) is not None:
+                              continue
                       if (
                           match.group(1) in dnr_stages
                           and match.group(2) == "error"
@@ -1542,6 +1695,17 @@ jobs:
                       if match.group(5) is not None:
                           safe += " ping_count=" + match.group(5)
                       output.write(safe + "\n")
+                      continue
+                  release_match = release_gate.search(line)
+                  if release_match and release_match.group(1) in release_gate_names:
+                      safe = "FLOORP_UBOL_RELEASE_GATE " + release_match.group(1)
+                      if release_match.group(2) is not None:
+                          safe += " attempt=" + release_match.group(2)
+                      output.write(safe + "\n")
+                      continue
+                  negative_match = negative_validation.search(line)
+                  if negative_match:
+                      output.write(negative_match.group(0) + "\n")
                       continue
                   counter_match = counter.search(line)
                   if counter_match:

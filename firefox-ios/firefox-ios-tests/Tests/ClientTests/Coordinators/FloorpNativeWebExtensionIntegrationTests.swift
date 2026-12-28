@@ -44,6 +44,32 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
         "reconcile-dnr-mutation",
         "reconcile-dnr-verification",
         "reconcile-dnr-match",
+        "dnr-local-static-readiness-wait",
+        "dnr-local-static-lease-wait",
+        "dnr-local-static-marker-read",
+        "dnr-local-static-keeper",
+        "dnr-local-static-ruleset-snapshot",
+        "dnr-local-static-marker-invalidate",
+        "dnr-local-static-native-write",
+        "dnr-local-static-readback",
+        "dnr-local-static-rollback-read",
+        "dnr-local-static-rollback-write",
+        "dnr-local-static-rollback-readback",
+        "dnr-local-static-marker-restore",
+        "dnr-local-dynamic-keeper-write",
+        "dnr-local-session-keeper-write",
+        "dnr-local-dynamic-write-lease-wait",
+        "dnr-local-dynamic-update-keeper-pre",
+        "dnr-local-dynamic-update-snapshot",
+        "dnr-local-dynamic-native-write",
+        "dnr-local-dynamic-confirm-read",
+        "dnr-local-dynamic-update-keeper-post",
+        "dnr-local-session-write-lease-wait",
+        "dnr-local-session-update-keeper-pre",
+        "dnr-local-session-update-snapshot",
+        "dnr-local-session-native-write",
+        "dnr-local-session-confirm-read",
+        "dnr-local-session-update-keeper-post",
         "reconcile-finalize",
         "keepalive-catalog-reconcile-protection",
         "keepalive-user-rule-final-restore",
@@ -53,6 +79,32 @@ private final class FloorpUBOLStartupStageScriptMessageHandler: NSObject, WKScri
         "reconcile-dnr-mutation",
         "reconcile-dnr-verification",
         "reconcile-dnr-match",
+        "dnr-local-static-readiness-wait",
+        "dnr-local-static-lease-wait",
+        "dnr-local-static-marker-read",
+        "dnr-local-static-keeper",
+        "dnr-local-static-ruleset-snapshot",
+        "dnr-local-static-marker-invalidate",
+        "dnr-local-static-native-write",
+        "dnr-local-static-readback",
+        "dnr-local-static-rollback-read",
+        "dnr-local-static-rollback-write",
+        "dnr-local-static-rollback-readback",
+        "dnr-local-static-marker-restore",
+        "dnr-local-dynamic-keeper-write",
+        "dnr-local-session-keeper-write",
+        "dnr-local-dynamic-write-lease-wait",
+        "dnr-local-dynamic-update-keeper-pre",
+        "dnr-local-dynamic-update-snapshot",
+        "dnr-local-dynamic-native-write",
+        "dnr-local-dynamic-confirm-read",
+        "dnr-local-dynamic-update-keeper-post",
+        "dnr-local-session-write-lease-wait",
+        "dnr-local-session-update-keeper-pre",
+        "dnr-local-session-update-snapshot",
+        "dnr-local-session-native-write",
+        "dnr-local-session-confirm-read",
+        "dnr-local-session-update-keeper-post",
     ]
     private static let allowedCategories: Set<String> = [
         "start",
@@ -8903,6 +8955,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             true
         )
 
+        print("FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_BEGIN")
         let rejectedRestore = try await optionsWebView.floorpCallAsyncJavaScript(
             """
             const backup = await import(browser.runtime.getURL('js/backup-restore.js'));
@@ -8966,6 +9019,7 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             contentWorld: .page,
             timeoutNanoseconds: 20_000_000_000
         ) as? [String: Any]
+        print("FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_END")
         let rejectedRestoreState = try XCTUnwrap(rejectedRestore)
         XCTAssertTrue(
             (rejectedRestoreState["restoreError"] as? String)?.contains(
@@ -9003,6 +9057,21 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
         )
         let retriedRollbackClose = try XCTUnwrap(
             rejectedRestoreState["retryClose"] as? [String: Any]
+        )
+        let negativeValidationPassed = (rejectedRestoreState["restoreError"] as? String)?
+            .contains("Settings restore DNR preflight failed") == true &&
+            Set(rejectedRestoreState["enabledRulesets"] as? [String] ?? []) == defaultRulesets &&
+            Set(rejectedRestoreState["persistedEnabledRulesets"] as? [String] ?? []) == defaultRulesets &&
+            rejectedRestoreState["developerMode"] as? Bool == false &&
+            rejectedRestoreState["hasRestoreJournal"] as? Bool == false &&
+            (rejectedRestoreState["journalMutationCount"] as? NSNumber)?.intValue == 0 &&
+            rollbackReadiness["ready"] as? Bool == true &&
+            failedRollbackClose["ready"] as? Bool == false &&
+            (failedRollbackClose["error"] as? String)?.isEmpty == false &&
+            retriedRollbackClose["ready"] as? Bool == true
+        print(
+            "FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_OUTCOME_"
+                + (negativeValidationPassed ? "PASS" : "FAIL")
         )
         XCTAssertEqual(retriedRollbackClose["ready"] as? Bool, true)
 
@@ -11314,6 +11383,32 @@ final class FloorpNativeWebExtensionIntegrationTests: XCTestCase {
             "reconcile-dnr-mutation",
             "reconcile-dnr-verification",
             "reconcile-dnr-match",
+            "dnr-local-static-readiness-wait",
+            "dnr-local-static-lease-wait",
+            "dnr-local-static-marker-read",
+            "dnr-local-static-keeper",
+            "dnr-local-static-ruleset-snapshot",
+            "dnr-local-static-marker-invalidate",
+            "dnr-local-static-native-write",
+            "dnr-local-static-readback",
+            "dnr-local-static-rollback-read",
+            "dnr-local-static-rollback-write",
+            "dnr-local-static-rollback-readback",
+            "dnr-local-static-marker-restore",
+            "dnr-local-dynamic-keeper-write",
+            "dnr-local-session-keeper-write",
+            "dnr-local-dynamic-write-lease-wait",
+            "dnr-local-dynamic-update-keeper-pre",
+            "dnr-local-dynamic-update-snapshot",
+            "dnr-local-dynamic-native-write",
+            "dnr-local-dynamic-confirm-read",
+            "dnr-local-dynamic-update-keeper-post",
+            "dnr-local-session-write-lease-wait",
+            "dnr-local-session-update-keeper-pre",
+            "dnr-local-session-update-snapshot",
+            "dnr-local-session-native-write",
+            "dnr-local-session-confirm-read",
+            "dnr-local-session-update-keeper-post",
         ]
         for stage in stages {
             for category in ["start", "complete"] {

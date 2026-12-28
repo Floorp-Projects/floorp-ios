@@ -21,8 +21,8 @@ import zipfile
 
 
 BASE_ARCHIVE_SHA256 = "62413b4155da10696fcdd45f28a898f7e3bc7e4653e2cf8a9a23ce4413f37f45"
-PATCH_SHA256 = "f02113f378dd2bd185b968568b49f153d57c7fc9395b80aab6beb9a6ad30e7da"
-PATCHED_ARCHIVE_SHA256 = "3682e0325821794cdf2dbc3eda7f5a5e8e4aae08df5c0e87278a0343a2f316ad"
+PATCH_SHA256 = "e6d5673eae6d96544fc87d218f957f99d2b6d709beb0d2ee797e2ebfd2563aba"
+PATCHED_ARCHIVE_SHA256 = "c14586e4d909761a81f90d3103d393721cf4e121d40dfacbf2dd27bff0545201"
 ARCHIVE_RELATIVE_PATH = "firefox-ios/Floorp/NativeWebExtensions/Bundled/uBOLite-floorp-ios-2026.825.1619.zip"
 PATCH_RELATIVE_PATH = "scripts/ci/pr216-ubol-settings-restore-diagnostics.patch"
 VERIFIER_RELATIVE_PATH = "scripts/native-webextensions/verify_bundled_extensions.py"
@@ -37,18 +37,21 @@ TARGET_MODULES = (
     "js/floorp-reconcile.js",
     "js/backup-restore.js",
     "js/ruleset-manager.js",
+    "js/ext-compat.js",
 )
 BASE_MODULE_SHA256 = {
     "js/debug.js": "0cc4733bdfdc208bf1da6bb565358c921a6a4d0bfdd6df274f06fe675c2d22b7",
     "js/floorp-reconcile.js": "32eb78fd501a5801054c3cda349dc05f439df4fa20c7661807ecd86e54e781b7",
     "js/backup-restore.js": "09dbc0518df0deafea3502d72a8bba66fe0394b5d7b88ccbf227a8ccfcfa921a",
     "js/ruleset-manager.js": "1dc84f8cef62d9b21c3134b70cb4b205562ae834583f79791619658a04ca87d8",
+    "js/ext-compat.js": "c57adf33fb80c5d4534e7bec68731d4a18cea840113eba438c7898230bb9c9ca",
 }
 PATCHED_MODULE_SHA256 = {
     "js/debug.js": "7f9ffa2c5e2131cd119d4e5d327a9189cb4306084fa2de9940125ab5d670aeef",
     "js/floorp-reconcile.js": "59ffd65ebb2e9ba018e77b95646ccbe3c2fdc573365e6c038033b57404269645",
     "js/backup-restore.js": "b7f74a28a54d345add1c620c25db200b2657e1f12fe40640edf499f49563ab05",
     "js/ruleset-manager.js": "b7bc02400e5d0bc495961251579abfdf0fa412f7d85340cbe410111852a4df69",
+    "js/ext-compat.js": "435668c461142e8c36f9858e636903a9ff97ecd996be64561b7c6cb27758e567",
 }
 INTEGRATION_TEST_RELATIVE_PATH = (
     "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/"
@@ -65,14 +68,14 @@ DIGEST_REFERENCE_COUNTS = {
 PINNED_DIGEST_REFERENCE_PRE_SHA256 = {
     "firefox-ios/Floorp/NativeWebExtensions/FloorpNativeWebExtensionModels.swift": "92b2eadce80060054e7766d6207287c0d67fc21a8cf0e6894a83f5b47e7f7ad6",
     "firefox-ios/Floorp/NativeWebExtensions/Bundled/uBOLite-floorp-ios-2026.825.1619.provenance.json": "021b13fb95fe26c140b1428238983e2307114ac7b5699b3784237f556640e831",
-    INTEGRATION_TEST_RELATIVE_PATH: "0bc06f89e32d9106cf6c1fde6a16148d563cd462162d1c9e2c525b11296f2173",
+    INTEGRATION_TEST_RELATIVE_PATH: "b3a8ea8a5187c2157480f77d8776b2266b79151a19e58543eb0e3a819fcc33b9",
     "docs/app-review-notes-native-webextensions.md": "6cac4f7e5e1c179b993eb0943c29a90517a7bf79bba5e96524db2aa0f8019b59",
     "docs/floorp-ios-wkwebextension-native-replacement-design.md": "5cd7a59a3cbc5d3d0c6fdfb03edd3400927c8cb07caa26aaafd1846066a948bd",
     VERIFIER_RELATIVE_PATH: VERIFIER_ORIGINAL_SHA256,
 }
 PROTECTED_FILE_SHA256 = {
     ".github/workflows/ci.yml": "914c1a93bade1101dee6a0e4a4f7ef54ada3ad51cd218f8fbd4ffa73e9445382",
-    ".github/workflows/pr216-intel-comparison.yml": "4b266cf27b9c24beaa68d417274099524496fd65204d4b39ec0b72a5570b151d",
+    ".github/workflows/pr216-intel-comparison.yml": "199875ee02e7630d79faaf4a9d91c587cf40f0a83295f5a47fb22e09e9686a57",
     "firefox-ios/firefox-ios-tests/Tests/FloorpCI.xctestplan": "24c938840430b36685ae17a0f95d48183b1506f8d6bc206cfdd4f90a9069ec1e",
     "firefox-ios/firefox-ios-tests/Tests/ClientTests/Coordinators/FloorpUBOLWebKitDiagnosticsTests.swift": "e5d64485add617ccf72a44b164def7af6b990165dfa3d8565202d53d2f7b8f03",
     "firefox-ios/Floorp/NativeWebExtensions/FloorpNativeWebExtensionInstaller.swift": "60f79346cab3d5d4e1243d98873fd68b598f81c6530169b8a83c0965e4eff6fa",
@@ -120,6 +123,38 @@ JS_DIAGNOSTIC_HOOK_REQUIREMENTS = {
         "rollbackDiagnostic.operationClass",
         "throw new AggregateError(",
     ),
+    "js/ext-compat.js": (
+        "export function runSafariDNROperation(operation, leaseWaitStage)",
+        "const dnrLocalDiagnosticStages = new Set([",
+        "'dnr-local-static-readiness-wait',",
+        "'dnr-local-static-lease-wait',",
+        "'dnr-local-static-marker-read',",
+        "'dnr-local-static-keeper',",
+        "'dnr-local-static-ruleset-snapshot',",
+        "'dnr-local-static-marker-invalidate',",
+        "'dnr-local-static-native-write',",
+        "'dnr-local-static-readback',",
+        "'dnr-local-static-rollback-read',",
+        "'dnr-local-static-rollback-write',",
+        "'dnr-local-static-rollback-readback',",
+        "'dnr-local-static-marker-restore',",
+        "'dnr-local-dynamic-keeper-write',",
+        "'dnr-local-session-keeper-write',",
+        "'dnr-local-dynamic-write-lease-wait',",
+        "'dnr-local-dynamic-update-keeper-pre',",
+        "'dnr-local-dynamic-update-snapshot',",
+        "'dnr-local-dynamic-native-write',",
+        "'dnr-local-dynamic-confirm-read',",
+        "'dnr-local-dynamic-update-keeper-post',",
+        "'dnr-local-session-write-lease-wait',",
+        "'dnr-local-session-update-keeper-pre',",
+        "'dnr-local-session-update-snapshot',",
+        "'dnr-local-session-native-write',",
+        "'dnr-local-session-confirm-read',",
+        "'dnr-local-session-update-keeper-post',",
+        "payload.operationClass = 'reconcile-dnr';",
+        "handler.postMessage(payload);",
+    ),
     "js/ruleset-manager.js": (
         "const reconcileDnrDiagnosticToken = Object.freeze({ floorpReconcileDnr: true });",
         "function beginReconcileDnrDiagnostic",
@@ -147,6 +182,32 @@ SWIFT_DIAGNOSTIC_HELPER_REQUIREMENTS = (
     "\"reconcile-dnr-mutation\",",
     "\"reconcile-dnr-verification\",",
     "\"reconcile-dnr-match\",",
+    "\"dnr-local-static-readiness-wait\",",
+    "\"dnr-local-static-lease-wait\",",
+    "\"dnr-local-static-marker-read\",",
+    "\"dnr-local-static-keeper\",",
+    "\"dnr-local-static-ruleset-snapshot\",",
+    "\"dnr-local-static-marker-invalidate\",",
+    "\"dnr-local-static-native-write\",",
+    "\"dnr-local-static-readback\",",
+    "\"dnr-local-static-rollback-read\",",
+    "\"dnr-local-static-rollback-write\",",
+    "\"dnr-local-static-rollback-readback\",",
+    "\"dnr-local-static-marker-restore\",",
+    "\"dnr-local-dynamic-keeper-write\",",
+    "\"dnr-local-session-keeper-write\",",
+    "\"dnr-local-dynamic-write-lease-wait\",",
+    "\"dnr-local-dynamic-update-keeper-pre\",",
+    "\"dnr-local-dynamic-update-snapshot\",",
+    "\"dnr-local-dynamic-native-write\",",
+    "\"dnr-local-dynamic-confirm-read\",",
+    "\"dnr-local-dynamic-update-keeper-post\",",
+    "\"dnr-local-session-write-lease-wait\",",
+    "\"dnr-local-session-update-keeper-pre\",",
+    "\"dnr-local-session-update-snapshot\",",
+    "\"dnr-local-session-native-write\",",
+    "\"dnr-local-session-confirm-read\",",
+    "\"dnr-local-session-update-keeper-post\",",
     "for invalidOperationClass in [\"restore-begin\", \"unknown\"]",
     "240_000_000_000",
     "extensionUserContentController.add(",

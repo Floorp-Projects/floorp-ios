@@ -207,20 +207,111 @@ def scan_xcresult(path, expected_test):
 
 
 def scan_evidence(path):
+    try:
+        evidence_size = Path(path).stat().st_size
+    except OSError:
+        evidence_size = None
     text = bounded_text(path, MAX_EVIDENCE_BYTES)
-    rollback = False
-    restore = False
-    for line in text.splitlines()[:1000]:
+    all_lines = text.splitlines()
+    truncated = (
+        evidence_size is not None and evidence_size > MAX_EVIDENCE_BYTES
+    ) or len(all_lines) > 1000
+    lines = all_lines[:1000]
+
+    def fields_for(line):
         if not EVIDENCE_LINE_RE.fullmatch(line):
-            continue
-        fields = dict(
+            return None
+        return dict(
             field.split("=", 1)
             for field in line.split()
             if "=" in field
         )
-        operation_class = fields.get("operation_class", "")
-        if fields.get("category") != "error":
+
+    begin_token = "FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_BEGIN"
+    end_token = "FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_END"
+    pass_token = "FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_OUTCOME_PASS"
+    fail_token = "FLOORP_UBOL_RESTORE_NEGATIVE_VALIDATION_OUTCOME_FAIL"
+    open_begin = None
+    segments = []
+    invalid_negative_markers = False
+    for index, line in enumerate(lines):
+        if line == begin_token:
+            if open_begin is not None:
+                invalid_negative_markers = True
+            else:
+                open_begin = index
             continue
+        if line == end_token:
+            if open_begin is None:
+                invalid_negative_markers = True
+            else:
+                segments.append({"begin": open_begin, "end": index, "pass": None})
+                open_begin = None
+            continue
+        if line in {pass_token, fail_token}:
+            matching_segment = None
+            if line == pass_token and index > 0 and lines[index - 1] == end_token:
+                for segment in reversed(segments):
+                    if segment["end"] == index - 1 and segment["pass"] is None:
+                        matching_segment = segment
+                        break
+            if matching_segment is None:
+                invalid_negative_markers = True
+            else:
+                matching_segment["pass"] = index
+    if open_begin is not None:
+        invalid_negative_markers = True
+
+    suppressed_error_indexes = set()
+    if (
+        not truncated
+        and not invalid_negative_markers
+        and len(segments) == 1
+        and segments[0]["pass"] is not None
+    ):
+        segment = segments[0]
+        inside = lines[segment["begin"] + 1:segment["end"]]
+        parsed = []
+        exact_shape = len(inside) == 4
+        for line in inside:
+            fields = fields_for(line)
+            if fields is None:
+                exact_shape = False
+                break
+            parsed.append(fields)
+        expected_shape = (
+            ("restore", "start", None, 0),
+            ("restore-validate", "start", None, 0),
+            ("restore-validate", "error", "restore-validate", None),
+            ("restore", "error", "restore-unknown", None),
+        )
+        if exact_shape:
+            for fields, expected in zip(parsed, expected_shape):
+                stage, category, operation_class, elapsed = expected
+                if fields.get("stage") != stage or fields.get("category") != category:
+                    exact_shape = False
+                    break
+                if fields.get("operation_class") != operation_class:
+                    exact_shape = False
+                    break
+                if elapsed is not None and fields.get("elapsed_ms") != str(elapsed):
+                    exact_shape = False
+                    break
+        if exact_shape:
+            suppressed_error_indexes = {
+                segment["begin"] + 3,
+                segment["begin"] + 4,
+            }
+
+    rollback = False
+    restore = False
+    for index, line in enumerate(lines):
+        fields = fields_for(line)
+        if fields is None or fields.get("category") != "error":
+            continue
+        if index in suppressed_error_indexes:
+            continue
+        operation_class = fields.get("operation_class", "")
         if operation_class.startswith("rollback-"):
             rollback = True
         elif operation_class.startswith("restore-"):

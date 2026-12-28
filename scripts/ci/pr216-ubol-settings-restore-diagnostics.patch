@@ -884,3 +884,541 @@
      excludeFromStrictBlock,
      filteringModesToDNR,
      getEffectiveUserRules,
+--- a/js/ext-compat.js
++++ b/js/ext-compat.js
+@@ -117,17 +117,29 @@
+     return current;
+ }
+ 
+-export function runSafariDNROperation(operation) {
++export function runSafariDNROperation(operation, leaseWaitStage) {
+     if ( isSafari === false ) { return operation(); }
++    const leaseWaitMeasurement = leaseWaitStage === undefined
++        ? undefined
++        : beginFloorpDNRLocalDiagnostic(leaseWaitStage);
++    const measuredOperation = ( ) => {
++        endFloorpDNRLocalDiagnostic(leaseWaitMeasurement);
++        return operation();
++    };
+     const lockManager = self.navigator?.locks;
+-    if ( typeof lockManager?.request === 'function' ) {
+-        return lockManager.request(
+-            safariDNROperationLockName,
+-            { mode: 'exclusive' },
+-            operation
+-        );
++    try {
++        if ( typeof lockManager?.request === 'function' ) {
++            return lockManager.request(
++                safariDNROperationLockName,
++                { mode: 'exclusive' },
++                measuredOperation
++            );
++        }
++        return runLocalSafariDNROperation(measuredOperation);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(leaseWaitMeasurement);
++        throw reason;
+     }
+-    return runLocalSafariDNROperation(operation);
+ }
+ 
+ function getNativeDynamicRules(...args) {
+@@ -178,8 +190,92 @@
+ 
+ function updateNativeSessionRules(options) {
+     return nativeDNR.updateSessionRules(options);
++}
++
++
++const dnrLocalDiagnosticStages = new Set([
++    'dnr-local-static-readiness-wait',
++    'dnr-local-static-lease-wait',
++    'dnr-local-static-marker-read',
++    'dnr-local-static-keeper',
++    'dnr-local-static-ruleset-snapshot',
++    'dnr-local-static-marker-invalidate',
++    'dnr-local-static-native-write',
++    'dnr-local-static-readback',
++    'dnr-local-static-rollback-read',
++    'dnr-local-static-rollback-write',
++    'dnr-local-static-rollback-readback',
++    'dnr-local-static-marker-restore',
++    'dnr-local-dynamic-keeper-write',
++    'dnr-local-session-keeper-write',
++    'dnr-local-dynamic-write-lease-wait',
++    'dnr-local-dynamic-update-keeper-pre',
++    'dnr-local-dynamic-update-snapshot',
++    'dnr-local-dynamic-native-write',
++    'dnr-local-dynamic-confirm-read',
++    'dnr-local-dynamic-update-keeper-post',
++    'dnr-local-session-write-lease-wait',
++    'dnr-local-session-update-keeper-pre',
++    'dnr-local-session-update-snapshot',
++    'dnr-local-session-native-write',
++    'dnr-local-session-confirm-read',
++    'dnr-local-session-update-keeper-post',
++]);
++
++function floorpDNRLocalDiagnosticNow() {
++    try {
++        const now = globalThis.performance?.now?.();
++        return typeof now === 'number' && Number.isFinite(now) ? now : undefined;
++    } catch {
++        return undefined;
++    }
++}
++
++function floorpDNRLocalDiagnosticElapsed(startedAt) {
++    const endedAt = floorpDNRLocalDiagnosticNow();
++    if ( typeof startedAt !== 'number' || typeof endedAt !== 'number' ) {
++        return 0;
++    }
++    return Math.max(0, Math.round(endedAt - startedAt));
++}
++
++function markFloorpDNRLocalDiagnostic(stage, category, startedAt) {
++    if ( dnrLocalDiagnosticStages.has(stage) === false ) { return; }
++    try {
++        const diagnosticWindow = typeof window === 'undefined' ? globalThis : window;
++        const handler = diagnosticWindow.webkit?.messageHandlers?.floorpUBOLStartupStage;
++        if ( typeof handler?.postMessage !== 'function' ) { return; }
++        const payload = {
++            stage,
++            category,
++            elapsedMilliseconds: floorpDNRLocalDiagnosticElapsed(startedAt),
++        };
++        if ( category === 'error' ) {
++            payload.operationClass = 'reconcile-dnr';
++        }
++        handler.postMessage(payload);
++    } catch {
++    }
+ }
+ 
++function beginFloorpDNRLocalDiagnostic(stage) {
++    const startedAt = floorpDNRLocalDiagnosticNow();
++    markFloorpDNRLocalDiagnostic(stage, 'start', startedAt);
++    return { stage, startedAt };
++}
++
++function endFloorpDNRLocalDiagnostic(measurement) {
++    if ( measurement === undefined ) { return; }
++    markFloorpDNRLocalDiagnostic(measurement.stage, 'complete', measurement.startedAt);
++}
++
++function errorFloorpDNRLocalDiagnostic(measurement) {
++    if ( measurement === undefined ) { return; }
++    markFloorpDNRLocalDiagnostic(measurement.stage, 'error', measurement.startedAt);
++}
++
++let safariStaticRulesetDiagnosticContext;
++
+ function getNativeEnabledRulesets(...args) {
+     return nativeDNR.getEnabledRulesets(...args);
+ }
+@@ -245,6 +341,9 @@
+     const updateRules = storageType === 'dynamic'
+         ? updateNativeDynamicRules
+         : updateNativeSessionRules;
++    const stagePrefix = storageType === 'dynamic'
++        ? 'dnr-local-dynamic'
++        : 'dnr-local-session';
+     let stores = await readNativeDNRStores();
+     let rules = rulesForSafariDNRStorage(stores, storageType);
+     let keeper = findSafariDNRKeeper(rules, storageType);
+@@ -256,9 +355,14 @@
+             'Maximum number of dynamic and session rules exceeded'
+         );
+     }
++    const keeperWriteMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-keeper-write`
++    );
+     try {
+         await updateRules({ addRules: [ structuredClone(safariDNRKeeperRule) ] });
++        endFloorpDNRLocalDiagnostic(keeperWriteMeasurement);
+     } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(keeperWriteMeasurement);
+         stores = await readNativeDNRStores();
+         rules = rulesForSafariDNRStorage(stores, storageType);
+         keeper = findSafariDNRKeeper(rules, storageType);
+@@ -291,12 +395,35 @@
+ }
+ 
+ async function ensureSafariDNRKeepers({ allowCapacityDeferral = false } = {}) {
+-    const ensure = allowCapacityDeferral
+-        ? ensureSafariDNRKeeperWithCapacityDeferral
+-        : ensureSafariDNRKeeper;
+-    const dynamic = await ensure('dynamic');
+-    const session = await ensure('session');
+-    return dynamic !== false && session !== false;
++    const diagnosticContext = safariStaticRulesetDiagnosticContext;
++    const measureKeeper = diagnosticContext !== undefined &&
++        diagnosticContext.keeperMeasurement === undefined;
++    if ( measureKeeper ) {
++        diagnosticContext.keeperMeasurement = beginFloorpDNRLocalDiagnostic(
++            'dnr-local-static-keeper'
++        );
++    }
++    try {
++        const ensure = allowCapacityDeferral
++            ? ensureSafariDNRKeeperWithCapacityDeferral
++            : ensureSafariDNRKeeper;
++        const dynamic = await ensure('dynamic');
++        const session = await ensure('session');
++        const result = dynamic !== false && session !== false;
++        if ( measureKeeper ) {
++            endFloorpDNRLocalDiagnostic(diagnosticContext.keeperMeasurement);
++            diagnosticContext.keeperComplete = true;
++        }
++        return result;
++    } catch(reason) {
++        if ( measureKeeper ) {
++            errorFloorpDNRLocalDiagnostic(diagnosticContext.keeperMeasurement);
++            if ( safariStaticRulesetDiagnosticContext === diagnosticContext ) {
++                safariStaticRulesetDiagnosticContext = undefined;
++            }
++        }
++        throw reason;
++    }
+ }
+ 
+ function assertNoSafariDNRKeeperCollision(options) {
+@@ -335,7 +462,19 @@
+ }
+ 
+ async function updateSafariDNRRules(storageType, options) {
+-    await ensureSafariDNRKeepers({ allowCapacityDeferral: true });
++    const stagePrefix = storageType === 'dynamic'
++        ? 'dnr-local-dynamic'
++        : 'dnr-local-session';
++    const preKeeperMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-update-keeper-pre`
++    );
++    try {
++        await ensureSafariDNRKeepers({ allowCapacityDeferral: true });
++        endFloorpDNRLocalDiagnostic(preKeeperMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(preKeeperMeasurement);
++        throw reason;
++    }
+     if ( options === undefined ) { return; }
+     if (
+         (options.addRules?.length || 0) === 0 &&
+@@ -344,7 +483,17 @@
+         return;
+     }
+ 
+-    const stores = await readNativeDNRStores();
++    const snapshotMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-update-snapshot`
++    );
++    let stores;
++    try {
++        stores = await readNativeDNRStores();
++        endFloorpDNRLocalDiagnostic(snapshotMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(snapshotMeasurement);
++        throw reason;
++    }
+     const otherStorageType = otherSafariDNRStorageType(storageType);
+     const targetRules = rulesForSafariDNRStorage(stores, storageType);
+     const otherRules = rulesForSafariDNRStorage(stores, otherStorageType);
+@@ -424,10 +573,30 @@
+     ) {
+         throw safariDNRCapacityError(storageType);
+     }
+-    const result = storageType === 'dynamic'
+-        ? await updateNativeDynamicRules(optionsWithKeeper)
+-        : await updateNativeSessionRules(optionsWithKeeper);
+-    const confirmedStores = await readNativeDNRStores();
++    const nativeWriteMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-native-write`
++    );
++    let result;
++    try {
++        result = storageType === 'dynamic'
++            ? await updateNativeDynamicRules(optionsWithKeeper)
++            : await updateNativeSessionRules(optionsWithKeeper);
++        endFloorpDNRLocalDiagnostic(nativeWriteMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(nativeWriteMeasurement);
++        throw reason;
++    }
++    const confirmReadMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-confirm-read`
++    );
++    let confirmedStores;
++    try {
++        confirmedStores = await readNativeDNRStores();
++        endFloorpDNRLocalDiagnostic(confirmReadMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(confirmReadMeasurement);
++        throw reason;
++    }
+     const confirmedTargetRules = rulesForSafariDNRStorage(
+         confirmedStores,
+         storageType
+@@ -439,7 +608,16 @@
+     if ( confirmedKeeper === undefined ) {
+         throw new Error(`Safari ${storageType} DNR keeper rule was not retained`);
+     }
+-    await ensureSafariDNRKeepers({ allowCapacityDeferral: true });
++    const postKeeperMeasurement = beginFloorpDNRLocalDiagnostic(
++        `${stagePrefix}-update-keeper-post`
++    );
++    try {
++        await ensureSafariDNRKeepers({ allowCapacityDeferral: true });
++        endFloorpDNRLocalDiagnostic(postKeeperMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(postKeeperMeasurement);
++        throw reason;
++    }
+     return result;
+ }
+ 
+@@ -497,22 +675,49 @@
+     api = nativeDNR,
+     runtimeAPI = webext.runtime
+ ) {
++    const diagnosticContext = safariStaticRulesetDiagnosticContext;
++    const measureSnapshot = diagnosticContext?.keeperComplete === true &&
++        diagnosticContext.snapshotMeasurement === undefined;
++    if ( measureSnapshot ) {
++        diagnosticContext.snapshotMeasurement = beginFloorpDNRLocalDiagnostic(
++            'dnr-local-static-ruleset-snapshot'
++        );
++    }
++    const finishSnapshot = category => {
++        if ( measureSnapshot === false ) { return; }
++        if ( category === 'error' ) {
++            errorFloorpDNRLocalDiagnostic(diagnosticContext.snapshotMeasurement);
++        } else {
++            endFloorpDNRLocalDiagnostic(diagnosticContext.snapshotMeasurement);
++        }
++        if ( safariStaticRulesetDiagnosticContext === diagnosticContext ) {
++            safariStaticRulesetDiagnosticContext = undefined;
++        }
++    };
+     return new Promise((resolve, reject) => {
+         const getEnabledRulesets = api === nativeDNR
+             ? getNativeEnabledRulesets
+             : api.getEnabledRulesets.bind(api);
+-        getEnabledRulesets(ids => {
+-            const lastError = runtimeAPI.lastError;
+-            if ( lastError ) {
+-                reject(new Error(lastError.message || `${lastError}`));
+-                return;
+-            }
+-            if ( Array.isArray(ids) === false ) {
+-                reject(new Error('Invalid enabled static DNR readback'));
+-                return;
+-            }
+-            resolve(ids);
+-        });
++        try {
++            getEnabledRulesets(ids => {
++                const lastError = runtimeAPI.lastError;
++                if ( lastError ) {
++                    finishSnapshot('error');
++                    reject(new Error(lastError.message || `${lastError}`));
++                    return;
++                }
++                if ( Array.isArray(ids) === false ) {
++                    finishSnapshot('error');
++                    reject(new Error('Invalid enabled static DNR readback'));
++                    return;
++                }
++                finishSnapshot('complete');
++                resolve(ids);
++            });
++        } catch(reason) {
++            finishSnapshot('error');
++            throw reason;
++        }
+     });
+ }
+ 
+@@ -632,29 +837,78 @@
+ // https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/declarativeNetRequest/
+ 
+ async function restoreEnabledRulesets(snapshot) {
+-    const current = new Set(await readNativeEnabledRulesetsNow());
++    const rollbackReadMeasurement = beginFloorpDNRLocalDiagnostic(
++        'dnr-local-static-rollback-read'
++    );
++    let currentRulesets;
++    try {
++        currentRulesets = await readNativeEnabledRulesetsNow();
++        endFloorpDNRLocalDiagnostic(rollbackReadMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(rollbackReadMeasurement);
++        throw reason;
++    }
++    const current = new Set(currentRulesets);
+     const before = new Set(snapshot);
+     const enableRulesetIds = snapshot.filter(id => current.has(id) === false);
+     const disableRulesetIds = Array.from(current).filter(id => before.has(id) === false);
+     if ( enableRulesetIds.length === 0 && disableRulesetIds.length === 0 ) {
+         return;
+     }
+-    await updateNativeEnabledRulesets({
+-        enableRulesetIds,
+-        disableRulesetIds,
+-    });
+-    const confirmed = await readNativeEnabledRulesetsNow();
++    const rollbackWriteMeasurement = beginFloorpDNRLocalDiagnostic(
++        'dnr-local-static-rollback-write'
++    );
++    try {
++        await updateNativeEnabledRulesets({
++            enableRulesetIds,
++            disableRulesetIds,
++        });
++        endFloorpDNRLocalDiagnostic(rollbackWriteMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(rollbackWriteMeasurement);
++        throw reason;
++    }
++    const rollbackReadbackMeasurement = beginFloorpDNRLocalDiagnostic(
++        'dnr-local-static-rollback-readback'
++    );
++    let confirmed;
++    try {
++        confirmed = await readNativeEnabledRulesetsNow();
++        endFloorpDNRLocalDiagnostic(rollbackReadbackMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(rollbackReadbackMeasurement);
++        throw reason;
++    }
+     if ( compareIds(confirmed, snapshot) === false ) {
+         throw new Error('Static ruleset rollback readback mismatch');
+     }
+ }
+ 
+ async function updateEnabledRulesetsAndResetRealms(options) {
+-    await seenRealmsReady;
+-    return runSafariDNROperation(async ( ) => {
+-        const marker = await runStorageOperation('session', ( ) =>
+-            webext.storage.session.get('safari.seenRealms')
++    const readinessMeasurement = beginFloorpDNRLocalDiagnostic(
++        'dnr-local-static-readiness-wait'
++    );
++    try {
++        await seenRealmsReady;
++        endFloorpDNRLocalDiagnostic(readinessMeasurement);
++    } catch(reason) {
++        errorFloorpDNRLocalDiagnostic(readinessMeasurement);
++        throw reason;
++    }
++    return runSafariDNROperation(async ( ) => {
++        const markerReadMeasurement = beginFloorpDNRLocalDiagnostic(
++            'dnr-local-static-marker-read'
+         );
++        let marker;
++        try {
++            marker = await runStorageOperation('session', ( ) =>
++                webext.storage.session.get('safari.seenRealms')
++            );
++            endFloorpDNRLocalDiagnostic(markerReadMeasurement);
++        } catch(reason) {
++            errorFloorpDNRLocalDiagnostic(markerReadMeasurement);
++            throw reason;
++        }
+         // Another extension realm may have invalidated the durable marker
+         // after this realm populated its cache. The shared marker read under
+         // the DNR lease is authoritative for both mutation and rollback.
+@@ -662,6 +916,7 @@
+         // Static ruleset changes do not delete dynamic/session SQLite rows.
+         // A legacy store at capacity may therefore defer its missing keepers
+         // while still allowing the independent static update to complete.
++        safariStaticRulesetDiagnosticContext = {};
+         await ensureSafariDNRKeepers({ allowCapacityDeferral: true });
+         const rulesetSnapshot = await readNativeEnabledRulesetsNow();
+         const expectedRulesets = new Set(rulesetSnapshot);
+@@ -672,20 +927,38 @@
+             expectedRulesets.delete(id);
+         }
+         const seenRealmsSnapshot = seenRealms;
++        let activeMeasurement;
+         try {
+             seenRealms = 0b00;
++            activeMeasurement = beginFloorpDNRLocalDiagnostic(
++                'dnr-local-static-marker-invalidate'
++            );
+             await runStorageOperation('session', ( ) =>
+                 webext.storage.session.remove('safari.seenRealms')
+             );
++            endFloorpDNRLocalDiagnostic(activeMeasurement);
++            activeMeasurement = undefined;
+             // Invalidate the durable realm completion marker before mutating the
+             // static rules. An eviction at either boundary can then only cause a
+             // harmless extra realm refresh, never a skipped refresh for new rules.
++            activeMeasurement = beginFloorpDNRLocalDiagnostic(
++                'dnr-local-static-native-write'
++            );
+             await updateNativeEnabledRulesets(options);
++            endFloorpDNRLocalDiagnostic(activeMeasurement);
++            activeMeasurement = undefined;
++            activeMeasurement = beginFloorpDNRLocalDiagnostic(
++                'dnr-local-static-readback'
++            );
+             const confirmedRulesets = await readNativeEnabledRulesetsNow();
++            endFloorpDNRLocalDiagnostic(activeMeasurement);
++            activeMeasurement = undefined;
+             if ( compareIds(confirmedRulesets, Array.from(expectedRulesets)) === false ) {
+                 throw new Error('Static ruleset update readback mismatch');
+             }
+         } catch(reason) {
++            errorFloorpDNRLocalDiagnostic(activeMeasurement);
++            activeMeasurement = undefined;
+             const rollbackErrors = [];
+             try {
+                 await restoreEnabledRulesets(rulesetSnapshot);
+@@ -693,6 +966,9 @@
+                 rollbackErrors.push(rollbackReason);
+             }
+             seenRealms = seenRealmsSnapshot;
++            const markerRestoreMeasurement = beginFloorpDNRLocalDiagnostic(
++                'dnr-local-static-marker-restore'
++            );
+             try {
+                 await runStorageOperation('session', ( ) => seenRealmsSnapshot === 0
+                     ? webext.storage.session.remove('safari.seenRealms')
+@@ -700,7 +976,9 @@
+                         'safari.seenRealms': seenRealmsSnapshot,
+                     })
+                 );
++                endFloorpDNRLocalDiagnostic(markerRestoreMeasurement);
+             } catch(rollbackReason) {
++                errorFloorpDNRLocalDiagnostic(markerRestoreMeasurement);
+                 rollbackErrors.push(rollbackReason);
+             }
+             if ( rollbackErrors.length !== 0 ) {
+@@ -711,7 +989,7 @@
+             }
+             throw reason;
+         }
+-    });
++    }, 'dnr-local-static-lease-wait');
+ }
+ 
+ const prepareUpdateRules = optionsBefore => {
+@@ -830,7 +1108,7 @@
+         return runSafariDNROperation(( ) => {
+             const optionsAfter = prepareUpdateRules(optionsBefore);
+             return updateSafariDNRRules('dynamic', optionsAfter);
+-        });
++        }, 'dnr-local-dynamic-write-lease-wait');
+     },
+     updateEnabledRulesets(...args) {
+         if ( isSafari === false ) {
+@@ -845,7 +1123,7 @@
+         return runSafariDNROperation(( ) => {
+             const optionsAfter = prepareUpdateRules(optionsBefore);
+             return updateSafariDNRRules('session', optionsAfter);
+-        });
++        }, 'dnr-local-session-write-lease-wait');
+     },
+     async setAllowAllRules(
+         id,
