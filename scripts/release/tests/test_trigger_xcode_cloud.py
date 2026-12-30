@@ -7,6 +7,7 @@ import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def load_module():
@@ -321,6 +322,8 @@ class TriggerContractTests(unittest.TestCase):
 
                 self.assertEqual(result["bundle_id_resource_id"], BUNDLE_RESOURCE_ID)
                 self.assertEqual(result["bundle_id_platform"], platform)
+                self.assertEqual(result["capability_id"], DEFAULT_BROWSER_CAPABILITY_ID)
+                self.assertEqual(result["capability_type"], "DEFAULT_WEB_BROWSER")
                 self.assertEqual(
                     [(method, path) for method, path, _ in api.calls],
                     [
@@ -1099,6 +1102,161 @@ class TriggerContractTests(unittest.TestCase):
         self.assertEqual(report["receipt"]["build"]["id"], "build-96")
         self.assertEqual(report["receipt"]["build"]["number"], "96")
         self.assertEqual(report["receipt"]["baseline"]["max_build_number"], "95")
+
+
+class BundleDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.exact = bundle_id_row(platform="IOS", resource_id="main-app")
+        self.similar = bundle_id_row(
+            identifier=BUNDLE_ID + "Daylight", platform="IOS", resource_id="daylight"
+        )
+
+    def check_run(self, bundles, *, capabilities=None, error=None):
+        events = []
+        baseline = f"/v1/builds?filter[app]={APP_ID}&sort=-version&limit=200"
+        capability_path = (
+            "/v1/bundleIds/main-app/bundleIdCapabilities"
+            "?fields[bundleIdCapabilities]=capabilityType"
+        )
+        responses = {
+            f"/v1/ciWorkflows/{WORKFLOW_ID}?include=product,repository": workflow_response(),
+            f"/v1/ciProducts/{PRODUCT_ID}?include=app": product_response(),
+            f"/v1/scmRepositories/{REPOSITORY_ID}/gitReferences?include=repository&limit=200":
+                references_response(),
+            baseline: {"data": [], "links": {"next": None}},
+            BUNDLE_IDS_QUERY_PATH: bundles,
+        }
+        if capabilities is not None:
+            responses[capability_path] = capabilities
+        expected = [("GET", path) for path in responses]
+        if error is None:
+            expected.append(("POST", "/v1/ciBuildRuns"))
+
+        def api_call(method, path, token):
+            events.append((method, path))
+            self.assertEqual(method, "GET")
+            self.assertIn(path, responses)
+            return responses[path]
+
+        def guarded_write(method, path, token, body, *guard):
+            events.append((method, path))
+            self.assertEqual(method, "POST")
+            self.assertIsNone(error, "dispatch attempted after rejected preflight")
+            self.assertEqual(json.loads(body), trigger.build_request(WORKFLOW_ID, REFERENCE_ID))
+            return {"data": {"type": "ciBuildRuns", "id": "run-1", "attributes": {}}}
+
+        client = SimpleNamespace(
+            load_credentials=lambda args: ("issuer", "key", Path("/unused/AuthKey.p8")),
+            make_jwt=lambda *args: "jwt",
+            canonical_state_sha256=lambda value: "f" * 64,
+            api_call=api_call,
+            guarded_write=guarded_write,
+        )
+        args = SimpleNamespace(
+            authorize_mutation=True, expected_head="a" * 40, branch="main",
+            source_tag=None, wait=False, workflow_id=WORKFLOW_ID,
+            expected_workflow_name=WORKFLOW_NAME, expected_repository=REPOSITORY_URL,
+            team_id="team-1", app_id=APP_ID, expected_bundle_id=BUNDLE_ID,
+            expected_marketing_version="0.3.0", expected_platform="IOS",
+            expected_min_os_version="18.4",
+        )
+        with patch.object(trigger, "load_client", return_value=client):
+            if error is None:
+                report = trigger.run(args)
+                self.assertEqual(report["signing_preflight"], {
+                    "bundle_id_resource_id": "main-app",
+                    "bundle_id_platform": "IOS",
+                    "capability_id": DEFAULT_BROWSER_CAPABILITY_ID,
+                    "capability_type": "DEFAULT_WEB_BROWSER",
+                })
+            else:
+                with self.assertRaisesRegex(ValueError, error):
+                    trigger.run(args)
+        self.assertEqual(events, expected)
+
+    def test_run_dispatches_only_for_exact_bundle_in_either_order(self):
+        for rows in ([self.exact, self.similar], [self.similar, self.exact]):
+            with self.subTest(first=rows[0]["id"]):
+                self.check_run(bundle_ids_response(rows), capabilities=capabilities_response())
+
+    def test_run_stops_before_capabilities_for_ambiguous_or_unsupported_bundle(self):
+        other = bundle_id_row(resource_id="another-main-app")
+        for name, rows, reason in (
+            ("empty", [], "bundle ID.*found 0"),
+            ("case", [bundle_id_row(BUNDLE_ID.lower())], "bundle ID.*found 0"),
+            ("two exact", [self.exact, other], "bundle ID.*found 2"),
+            ("two exact plus similar", [self.exact, self.similar, other], "bundle ID.*found 2"),
+            ("unsupported duplicate", [self.exact, self.similar,
+                                       bundle_id_row(platform="MAC_OS")], "bundle ID.*found 2"),
+            ("repeated exact resource", [self.exact, self.exact.copy()], "duplicate resource ID"),
+            ("resource collision", [self.exact, dict(self.similar, id="main-app")],
+             "duplicate resource ID"),
+        ):
+            with self.subTest(case=name):
+                self.check_run(bundle_ids_response(rows), error=reason)
+        for platform in ("MAC_OS", "UNKNOWN", None, []):
+            with self.subTest(platform=platform):
+                self.check_run(
+                    bundle_ids_response([self.similar, bundle_id_row(platform=platform)]),
+                    error="not iOS-compatible",
+                )
+
+    def test_run_stops_on_invalid_row_next_to_exact_bundle(self):
+        for name, row, reason in (
+            ("non-object", None, "non-bundleIds resource"),
+            ("missing attributes", {"type": "bundleIds", "id": "bad"}, "has no attributes"),
+            ("missing identifier", dict(self.similar, attributes={}), "identifier is invalid"),
+            ("invalid identifier", bundle_id_row(7, resource_id="bad"), "identifier is invalid"),
+        ):
+            for first in (True, False):
+                with self.subTest(case=name, malformed_first=first):
+                    rows = [row, self.exact] if first else [self.exact, row]
+                    self.check_run(bundle_ids_response(rows), error=reason)
+
+    def test_run_stops_on_incomplete_collection_at_each_stage(self):
+        for name, override, reason in (
+            ("non-array", {"data": {}}, "data must be an array"),
+            ("bad links", {"links": []}, "pagination metadata is malformed"),
+            ("next page", {"links": {"next": "/next"}}, "is paginated"),
+        ):
+            bundles = bundle_ids_response([self.exact, self.similar])
+            with self.subTest(case=name, stage="bundles"):
+                self.check_run(bundles | override, error=reason)
+            with self.subTest(case=name, stage="capabilities"):
+                self.check_run(
+                    bundles, capabilities=capabilities_response() | override, error=reason
+                )
+
+    def test_run_never_tries_similar_bundle_when_exact_capabilities_fail(self):
+        required = "DEFAULT_WEB_BROWSER"
+        duplicate = capabilities_response([required, required])
+        duplicate["data"][1]["id"] = "second-browser"
+        for name, response, reason in (
+            ("missing", capabilities_response(LIVE_CAPABILITIES_WITHOUT_DEFAULT_BROWSER),
+             "DEFAULT_WEB_BROWSER capability; found 0"),
+            ("duplicate", duplicate, "DEFAULT_WEB_BROWSER capability; found 2"),
+            ("same resource", capabilities_response([required, required]),
+             "duplicate resource ID"),
+        ):
+            with self.subTest(case=name):
+                self.check_run(
+                    bundle_ids_response([self.similar, self.exact]),
+                    capabilities=response, error=reason,
+                )
+
+    def test_run_rejects_invalid_capability_alongside_required_one(self):
+        for name, extra, reason in (
+            ("absent", {}, "capability has no attributes"),
+            ("empty", {"attributes": {"capabilityType": ""}}, "capability type is invalid"),
+            ("non-string", {"attributes": {"capabilityType": 7}}, "capability type is invalid"),
+        ):
+            response = capabilities_response(["DEFAULT_WEB_BROWSER"])
+            response["data"].append({"type": "bundleIdCapabilities", "id": "bad", **extra})
+            with self.subTest(case=name):
+                self.check_run(
+                    bundle_ids_response([self.exact, self.similar]),
+                    capabilities=response, error=reason,
+                )
 
 
 if __name__ == "__main__":
