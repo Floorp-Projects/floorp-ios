@@ -217,17 +217,23 @@ def verify_distribution_signing_capability(
     bundle_ids = receipt_validator.collection_rows(
         bundle_response, "bundleIds", "Floorp distribution bundle ID"
     )
-    if len(bundle_ids) != 1:
+    exact_matches = []
+    for bundle_id in bundle_ids:
+        attributes = bundle_id.get("attributes")
+        if not isinstance(attributes, dict):
+            raise ValueError("Floorp distribution bundle ID has no attributes")
+        row_identifier = attributes.get("identifier")
+        if not isinstance(row_identifier, str) or not row_identifier.strip():
+            raise ValueError("Floorp distribution bundle ID identifier is invalid")
+        if row_identifier == expected_bundle_id:
+            exact_matches.append((bundle_id, attributes))
+    if len(exact_matches) != 1:
         raise ValueError(
             "expected exactly one registered iOS bundle ID for "
-            f"{expected_bundle_id!r}, found {len(bundle_ids)}"
+            f"{expected_bundle_id!r} with an exact case-sensitive identifier, "
+            f"found {len(exact_matches)}"
         )
-    bundle_id = bundle_ids[0]
-    attributes = bundle_id.get("attributes")
-    if not isinstance(attributes, dict):
-        raise ValueError("Floorp distribution bundle ID has no attributes")
-    if attributes.get("identifier") != expected_bundle_id:
-        raise ValueError("Floorp distribution bundle ID identifier does not match")
+    bundle_id, attributes = exact_matches[0]
     platform = attributes.get("platform")
     if not isinstance(platform, str) or platform not in IOS_BUNDLE_ID_PLATFORMS:
         raise ValueError("Floorp distribution bundle ID is not iOS-compatible")

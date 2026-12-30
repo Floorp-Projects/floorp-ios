@@ -37,6 +37,17 @@ REPOSITORY_URL = "https://github.com/Floorp-Projects/floorp-ios.git"
 APP_ID = "6796708699"
 BUNDLE_ID = "app.floorp.Floorp"
 CATALOG_TAG = "floorp-catalog-" + "a" * 40
+BUNDLE_IDS_QUERY_PATH = (
+    "/v1/bundleIds"
+    f"?filter[identifier]={BUNDLE_ID}"
+    "&filter[platform]=IOS"
+    "&fields[bundleIds]=identifier,platform"
+    "&limit=200"
+)
+BUNDLE_CAPABILITIES_QUERY_PATH = (
+    f"/v1/bundleIds/{BUNDLE_RESOURCE_ID}/bundleIdCapabilities"
+    "?fields[bundleIdCapabilities]=capabilityType"
+)
 
 
 def workflow_response():
@@ -106,6 +117,18 @@ def references_response(rows=None):
             }
         ],
         "links": {"next": None},
+    }
+
+
+def bundle_id_row(
+    identifier=BUNDLE_ID,
+    platform="UNIVERSAL",
+    resource_id=BUNDLE_RESOURCE_ID,
+):
+    return {
+        "type": "bundleIds",
+        "id": resource_id,
+        "attributes": {"identifier": identifier, "platform": platform},
     }
 
 
@@ -286,6 +309,175 @@ class TriggerContractTests(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_signing_preflight_accepts_exact_ios_or_universal_bundle(self):
+        for platform in ("IOS", "UNIVERSAL"):
+            with self.subTest(platform=platform):
+                api = FakeAPI(
+                    bundle_ids=bundle_ids_response([bundle_id_row(platform=platform)])
+                )
+
+                result = trigger.verify_distribution_signing_capability(api, BUNDLE_ID)
+
+                self.assertEqual(result["bundle_id_resource_id"], BUNDLE_RESOURCE_ID)
+                self.assertEqual(result["bundle_id_platform"], platform)
+                self.assertEqual(
+                    [(method, path) for method, path, _ in api.calls],
+                    [
+                        ("GET", BUNDLE_IDS_QUERY_PATH),
+                        ("GET", BUNDLE_CAPABILITIES_QUERY_PATH),
+                    ],
+                )
+
+    def test_signing_preflight_selects_exact_identifier_among_similar_rows(self):
+        exact = bundle_id_row()
+        for identifier in (BUNDLE_ID + ".beta", BUNDLE_ID.lower()):
+            similar = bundle_id_row(
+                identifier=identifier,
+                resource_id="bundle-id-similar",
+            )
+            for rows in ([exact, similar], [similar, exact]):
+                with self.subTest(identifier=identifier, first=rows[0]["id"]):
+                    api = FakeAPI(bundle_ids=bundle_ids_response(rows))
+
+                    result = trigger.verify_distribution_signing_capability(
+                        api, BUNDLE_ID
+                    )
+
+                    self.assertEqual(
+                        result["bundle_id_resource_id"], BUNDLE_RESOURCE_ID
+                    )
+                    self.assertEqual(
+                        [(method, path) for method, path, _ in api.calls],
+                        [
+                            ("GET", BUNDLE_IDS_QUERY_PATH),
+                            ("GET", BUNDLE_CAPABILITIES_QUERY_PATH),
+                        ],
+                    )
+                    self.assertNotIn("bundle-id-similar", api.calls[1][1])
+
+    def test_signing_preflight_does_not_fall_back_to_similar_or_case_mismatch(self):
+        cases = (
+            ("empty", []),
+            (
+                "only similar",
+                [
+                    bundle_id_row(
+                        identifier=BUNDLE_ID + ".beta",
+                        resource_id="bundle-id-similar",
+                    )
+                ],
+            ),
+            (
+                "case mismatch",
+                [
+                    bundle_id_row(
+                        identifier=BUNDLE_ID.lower(),
+                        resource_id="bundle-id-case-mismatch",
+                    )
+                ],
+            ),
+        )
+        for name, rows in cases:
+            with self.subTest(case=name):
+                api = FakeAPI(bundle_ids=bundle_ids_response(rows))
+                with self.assertRaisesRegex(
+                    ValueError, "exactly one registered iOS bundle ID.*found 0"
+                ):
+                    trigger.verify_distribution_signing_capability(api, BUNDLE_ID)
+                self.assertEqual(
+                    [(method, path) for method, path, _ in api.calls],
+                    [("GET", BUNDLE_IDS_QUERY_PATH)],
+                )
+
+    def test_signing_preflight_rejects_duplicate_exact_matches_before_platform_check(self):
+        api = FakeAPI(
+            bundle_ids=bundle_ids_response(
+                [
+                    bundle_id_row(
+                        platform="MAC_OS", resource_id="bundle-id-duplicate-1"
+                    ),
+                    bundle_id_row(
+                        platform="IOS", resource_id="bundle-id-duplicate-2"
+                    ),
+                ]
+            )
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "exactly one registered iOS bundle ID.*found 2"
+        ):
+            trigger.verify_distribution_signing_capability(api, BUNDLE_ID)
+        self.assertEqual(
+            [(method, path) for method, path, _ in api.calls],
+            [("GET", BUNDLE_IDS_QUERY_PATH)],
+        )
+
+    def test_signing_preflight_rejects_malformed_bundle_rows_even_with_valid_exact_match(self):
+        wrong_type = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-wrong-type"
+        )
+        wrong_type["type"] = "bundleIdCapabilities"
+        missing_id = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-missing-id"
+        )
+        del missing_id["id"]
+        blank_id = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-blank-id"
+        )
+        blank_id["id"] = ""
+        nonstring_id = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-nonstring-id"
+        )
+        nonstring_id["id"] = 7
+        missing_attributes = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-missing-attributes"
+        )
+        del missing_attributes["attributes"]
+        nonobject_attributes = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-nonobject-attributes"
+        )
+        nonobject_attributes["attributes"] = []
+        missing_identifier = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-missing-identifier"
+        )
+        del missing_identifier["attributes"]["identifier"]
+        blank_identifier = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta", resource_id="bundle-id-blank-identifier"
+        )
+        blank_identifier["attributes"]["identifier"] = ""
+        whitespace_identifier = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta",
+            resource_id="bundle-id-whitespace-identifier",
+        )
+        whitespace_identifier["attributes"]["identifier"] = "   "
+        nonstring_identifier = bundle_id_row(
+            identifier=BUNDLE_ID + ".beta",
+            resource_id="bundle-id-nonstring-identifier",
+        )
+        nonstring_identifier["attributes"]["identifier"] = 7
+        variants = (
+            ("wrong type", wrong_type),
+            ("missing id", missing_id),
+            ("blank id", blank_id),
+            ("nonstring id", nonstring_id),
+            ("missing attributes", missing_attributes),
+            ("nonobject attributes", nonobject_attributes),
+            ("missing identifier", missing_identifier),
+            ("blank identifier", blank_identifier),
+            ("whitespace identifier", whitespace_identifier),
+            ("nonstring identifier", nonstring_identifier),
+        )
+        for name, malformed in variants:
+            for rows in ([bundle_id_row(), malformed], [malformed, bundle_id_row()]):
+                with self.subTest(variant=name, first_id=rows[0].get("id")):
+                    api = FakeAPI(bundle_ids=bundle_ids_response(rows))
+                    with self.assertRaises(ValueError):
+                        trigger.verify_distribution_signing_capability(api, BUNDLE_ID)
+                    self.assertEqual(
+                        [(method, path) for method, path, _ in api.calls],
+                        [("GET", BUNDLE_IDS_QUERY_PATH)],
+                    )
 
     def test_signing_preflight_rejects_missing_or_duplicate_bundle_id(self):
         duplicate = bundle_ids_response()["data"] + [
@@ -677,6 +869,90 @@ class TriggerContractTests(unittest.TestCase):
             trigger.load_client = original_load_client
 
         self.assertEqual(fake_client.writes, [])
+
+    def test_run_rejects_similar_only_bundle_identity_before_capability_lookup_or_dispatch(self):
+        class FakeClient:
+            def __init__(self):
+                self.reads = []
+                self.writes = []
+
+            @staticmethod
+            def load_credentials(arguments):
+                return "issuer", "key", Path("/unused/AuthKey.p8")
+
+            @staticmethod
+            def make_jwt(*arguments):
+                return "jwt"
+
+            @staticmethod
+            def canonical_state_sha256(value):
+                return "f" * 64
+
+            def api_call(self, method, path, token):
+                self.reads.append((method, path, token))
+                if method != "GET":
+                    raise AssertionError("unexpected write outside guarded_write")
+                if path.startswith(f"/v1/ciWorkflows/{WORKFLOW_ID}"):
+                    return workflow_response()
+                if path.startswith(f"/v1/ciProducts/{PRODUCT_ID}"):
+                    return product_response()
+                if path.startswith(
+                    f"/v1/scmRepositories/{REPOSITORY_ID}/gitReferences"
+                ):
+                    return references_response()
+                if path == f"/v1/builds?filter[app]={APP_ID}&sort=-version&limit=200":
+                    return {"data": [], "links": {"next": None}}
+                if path.startswith("/v1/bundleIds?"):
+                    return bundle_ids_response(
+                        [
+                            bundle_id_row(
+                                identifier=BUNDLE_ID + ".beta",
+                                resource_id="bundle-id-similar",
+                            )
+                        ]
+                    )
+                if "/bundleIdCapabilities?" in path:
+                    raise AssertionError("similar bundle capability lookup is forbidden")
+                raise AssertionError(f"unexpected read: {method} {path}")
+
+            def guarded_write(self, *arguments):
+                self.writes.append(arguments)
+                raise AssertionError("Xcode Cloud dispatch must remain unreachable")
+
+        fake_client = FakeClient()
+        original_load_client = trigger.load_client
+        trigger.load_client = lambda: fake_client
+        try:
+            with self.assertRaisesRegex(ValueError, "exactly one registered iOS bundle ID"):
+                trigger.run(
+                    SimpleNamespace(
+                        authorize_mutation=True,
+                        expected_head="a" * 40,
+                        branch="main",
+                        source_tag=None,
+                        wait=False,
+                        workflow_id=WORKFLOW_ID,
+                        expected_workflow_name=WORKFLOW_NAME,
+                        expected_repository=REPOSITORY_URL,
+                        team_id="team-1",
+                        app_id=APP_ID,
+                        expected_bundle_id=BUNDLE_ID,
+                        expected_marketing_version="0.3.0",
+                        expected_platform="IOS",
+                        expected_min_os_version="18.4",
+                    )
+                )
+        finally:
+            trigger.load_client = original_load_client
+
+        self.assertEqual(fake_client.writes, [])
+        self.assertTrue(all(method == "GET" for method, _, _ in fake_client.reads))
+        self.assertTrue(
+            any(path.startswith("/v1/bundleIds?") for _, path, _ in fake_client.reads)
+        )
+        self.assertFalse(
+            any("/bundleIdCapabilities?" in path for _, path, _ in fake_client.reads)
+        )
 
     def test_waited_run_returns_exact_source_bound_new_build_receipt(self):
         class FakeClient:
